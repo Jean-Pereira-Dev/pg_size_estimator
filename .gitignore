@@ -1,0 +1,55 @@
+# Rust/Cargo build artifacts
+/target/
+/Cargo.lock
+
+# IDE and editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Operating system files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Environment and configuration
+.env
+.env.local
+.env.*.local
+
+# Build artifacts and temporary files
+*.orig
+*.tmp
+*.temp
+/tmp/
+
+# Note: build_number.txt is tracked for version management
+
+# Test artifacts
+test_results_summary.md
+
+# Security and audit files
+audit.json
+security_report.html
+
+# Logs
+*.log
+logs/
+
+# Lock files for fetch operations
+fetch..lock
+status..lock
+
+# Binary releases
+releases/
+dist/
+
+# Embedded git repositories (submodules)
+fetch/
+status/

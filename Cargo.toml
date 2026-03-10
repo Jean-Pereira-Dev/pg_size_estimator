@@ -1,0 +1,57 @@
+[package]
+name = "pg_size_estimator"
+version = "1.0.3"
+edition = "2021"
+license = "BSD-3-Clause"
+authors = ["Jean Pereira <jean.pereira.gmx@gmail.com>"]
+description = "Enterprise PostgreSQL size estimator with partition awareness and security hardening"
+repository = "https://github.com/Jean-Pereira-Dev/pg_size_estimator"
+homepage = "https://github.com/Jean-Pereira-Dev/pg_size_estimator"
+documentation = "pg_size_estimator --help"
+readme = "README.md"
+keywords = ["postgresql", "database", "sizing", "estimation", "security"]
+categories = ["database", "command-line-utilities", "development-tools"]
+include = [
+    "src/**/*",
+    "Cargo.toml",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md"
+]
+
+[package.metadata]
+# Additional metadata for signing and attribution
+msrv = "1.89.0"  # Minimum Supported Rust Version
+maintainer = "Jean Pereira <jean.pereira.gmx@gmail.com>"
+build-date = "2025-10-08"
+security-audited = true
+
+[dependencies]
+tokio = { version = "1.39", features = ["rt-multi-thread", "macros"] }
+tokio-postgres = "0.7"
+clap = { version = "4.5", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+regex = "1"
+
+# Testing configuration
+[profile.test]
+opt-level = 1    # Faster test execution
+debug = true     # Debugging information for tests
+# Note: panic = "unwind" is the default for test profile
+
+# Build profiles  
+[profile.release]
+lto = true          # Link-time optimization
+codegen-units = 1   # Better optimization
+panic = "abort"     # Smaller binaries
+strip = true        # Remove debug symbols
+
+[profile.dev]
+opt-level = 0
+debug = true
+overflow-checks = true
+panic = "unwind" # Required for tests and development
