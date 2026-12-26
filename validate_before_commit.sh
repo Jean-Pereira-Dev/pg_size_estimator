@@ -40,14 +40,22 @@ validate_step "Clippy Lints" "cargo clippy --all-targets --all-features -- -D wa
 # 3. Run unit tests
 validate_step "Unit Tests" "cargo test --lib --all-features"
 
-# 4. Run security tests
-validate_step "Security Tests" "cargo test test_security_validation --all-features"
+# 4. Run database tests when a test database is reachable
+if psql -h "${PGHOST:-localhost}" -p "${PGPORT:-5432}" -U "${PGUSER:-dev_test}" -d "${PGDATABASE:-dev_test}" -w -c "select 1" >/dev/null 2>&1; then
+    validate_step "Database Tests" "cargo test --tests --all-features"
+else
+    echo -e "${YELLOW}▶ Database Tests: SKIPPED, no test database (see TESTING.md)${NC}"
+fi
 
 # 5. Check build
 validate_step "Release Build" "cargo build --release"
 
 # 6. Security audit
-validate_step "Security Audit" "cargo audit || echo 'cargo-audit not installed, skipping'"
+if cargo audit --version >/dev/null 2>&1; then
+    validate_step "Security Audit" "cargo audit"
+else
+    echo -e "${YELLOW}▶ Security Audit: SKIPPED, cargo-audit is not installed${NC}"
+fi
 
 # 6b. Dependency policy checks (if available)
 if cargo deny --version >/dev/null 2>&1; then
@@ -85,7 +93,7 @@ echo "Cargo.toml version: $CARGO_VERSION"
 echo -e "\n${BLUE}===========================================${NC}"
 
 if [ $VALIDATION_FAILED -eq 0 ]; then
-    echo -e "${GREEN} ALL VALIDATIONS PASSED!${NC}"
+    echo -e "${GREEN} All checks that ran have passed${NC}"
     echo -e "${GREEN} Ready to commit and push${NC}"
     echo
     echo -e "${BLUE}Next steps:${NC}"

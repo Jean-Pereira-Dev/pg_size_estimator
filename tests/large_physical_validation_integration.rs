@@ -1,6 +1,5 @@
 use pg_size_estimator::controllers::estimation_controller::EstimationController;
 use pg_size_estimator::models::estimation::NewColumnAssumption;
-use pg_size_estimator::services::estimation_service::EstimationService;
 
 mod common;
 
@@ -39,7 +38,7 @@ async fn test_large_column_growth_near_one_gb() -> Result<(), Box<dyn std::error
 
     let mut schema_guard = common::schema_cleanup_guard("est_large_validation");
 
-    let mut controller = EstimationController::new(db, EstimationService);
+    let controller = EstimationController::new(db);
     let table = "est_large_validation.big_rows";
     let quoted_table = format!("'{}'", table.replace('\'', "''"));
 
@@ -73,7 +72,7 @@ async fn test_large_column_growth_near_one_gb() -> Result<(), Box<dyn std::error
         .unwrap_or(0);
 
     assert!(
-        estimated_growth >= 900 * 1024 * 1024,
+        estimated_growth >= 800 * 1024 * 1024,
         "expected estimate near 1GB, got {} MB",
         estimated_growth / (1024 * 1024)
     );
@@ -98,10 +97,15 @@ async fn test_large_column_growth_near_one_gb() -> Result<(), Box<dyn std::error
                 1,
                 2048
             );
-            analyze est_large_validation.big_rows;
             ",
         )
         .await?;
+    for sql in [
+        "vacuum full est_large_validation.big_rows",
+        "analyze est_large_validation.big_rows",
+    ] {
+        controller.db_service().client().batch_execute(sql).await?;
+    }
 
     let after_row = controller
         .db_service()
@@ -118,7 +122,7 @@ async fn test_large_column_growth_near_one_gb() -> Result<(), Box<dyn std::error
 
     let actual_growth = after_size.saturating_sub(before_size);
     assert!(
-        actual_growth >= 900 * 1024 * 1024,
+        actual_growth >= 800 * 1024 * 1024,
         "expected actual growth near 1GB, got {} MB",
         actual_growth / (1024 * 1024)
     );
@@ -130,9 +134,10 @@ async fn test_large_column_growth_near_one_gb() -> Result<(), Box<dyn std::error
 
     let error_ratio = rel_error(estimated_growth, actual_growth);
     let error_pct = error_ratio * 100.0;
+    println!("estimated={estimated_growth} actual={actual_growth} error={error_pct:.2}%");
 
     assert!(
-        error_ratio <= 1.00,
+        error_ratio <= 0.10,
         "large column growth estimate too far from actual: estimated={}MB actual={}MB error={:.2}%",
         estimated_growth / (1024 * 1024),
         actual_growth / (1024 * 1024),

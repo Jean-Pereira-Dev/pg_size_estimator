@@ -1,6 +1,5 @@
 use pg_size_estimator::controllers::estimation_controller::EstimationController;
 use pg_size_estimator::models::estimation::NewColumnAssumption;
-use pg_size_estimator::services::estimation_service::EstimationService;
 
 mod common;
 
@@ -32,7 +31,7 @@ async fn test_estimation_matches_real_objects() -> Result<(), Box<dyn std::error
 
             insert into est_validation.base_table (payload)
             select repeat('x', 40)
-            from generate_series(1, 5000);
+            from generate_series(1, 20000);
 
             analyze est_validation.base_table;
             ",
@@ -41,7 +40,7 @@ async fn test_estimation_matches_real_objects() -> Result<(), Box<dyn std::error
 
     let mut schema_guard = common::schema_cleanup_guard("est_validation");
 
-    let mut controller = EstimationController::new(db, EstimationService);
+    let controller = EstimationController::new(db);
 
     let table_name = "est_validation.base_table";
 
@@ -99,10 +98,15 @@ async fn test_estimation_matches_real_objects() -> Result<(), Box<dyn std::error
             "
             alter table est_validation.base_table add column new_col varchar(40);
             update est_validation.base_table set new_col = lpad(id::text, 40, '0');
-            analyze est_validation.base_table;
             ",
         )
         .await?;
+    for sql in [
+        "vacuum full est_validation.base_table",
+        "analyze est_validation.base_table",
+    ] {
+        controller.db_service().client().batch_execute(sql).await?;
+    }
 
     let after_row = controller
         .db_service()
@@ -120,7 +124,7 @@ async fn test_estimation_matches_real_objects() -> Result<(), Box<dyn std::error
     assert!(actual_col_growth > 0);
     let col_error_pct = rel_error(col_estimated_growth, actual_col_growth) * 100.0;
     assert!(
-        rel_error(col_estimated_growth, actual_col_growth) <= 1.00,
+        rel_error(col_estimated_growth, actual_col_growth) <= 0.10,
         "column growth estimate too far from actual: estimated={} actual={} error={:.2}%",
         col_estimated_growth,
         actual_col_growth,
@@ -150,7 +154,7 @@ async fn test_estimation_matches_real_objects() -> Result<(), Box<dyn std::error
     assert!(idx_actual > 0);
     let idx_error_pct = rel_error(idx_est.estimated_size_bytes, idx_actual) * 100.0;
     assert!(
-        rel_error(idx_est.estimated_size_bytes, idx_actual) <= 5.00,
+        rel_error(idx_est.estimated_size_bytes, idx_actual) <= 0.10,
         "index estimate too far from actual: estimated={} actual={} error={:.2}%",
         idx_est.estimated_size_bytes,
         idx_actual,

@@ -42,7 +42,7 @@ fn main() {
 
     // Add build timestamp
     let build_time = if let Ok(output) = Command::new("date")
-        .args(["+%Y-%m-%d %H:%M:%S UTC"])
+        .args(["-u", "+%Y-%m-%d %H:%M:%S UTC"])
         .output()
     {
         String::from_utf8(output.stdout)
@@ -75,11 +75,6 @@ fn main() {
             let git_tag = String::from_utf8(output.stdout).unwrap().trim().to_string();
             println!("cargo:rustc-env=GIT_TAG={}", git_tag);
         }
-    }
-
-    // Add build host information
-    if let Ok(hostname) = env::var("HOSTNAME").or_else(|_| env::var("COMPUTERNAME")) {
-        println!("cargo:rustc-env=BUILD_HOST={}", hostname);
     }
 
     // Add Rust version

@@ -71,7 +71,7 @@ run_test "version output" "$BINARY --version"
 
 # Test 3: Database connection and PostgreSQL version validation
 echo "Testing database connection and PostgreSQL version validation:"
-if $BINARY -d "$PGDATABASE" table information_schema.tables 2>/dev/null >/dev/null; then
+if $BINARY -d "$PGDATABASE" table pg_catalog.pg_class 2>/dev/null >/dev/null; then
     echo " Database connection successful"
     echo " PostgreSQL version validation passed (14+ detected)"
 else
@@ -83,9 +83,6 @@ fi
 echo ""
 
 # Test 4: Table size estimation for system tables
-run_test_with_output "table size estimation (information_schema.tables)" \
-    "$BINARY -d $PGDATABASE table information_schema.tables"
-
 run_test_with_output "table size estimation (pg_catalog.pg_class)" \
     "$BINARY -d $PGDATABASE table pg_catalog.pg_class"
 
@@ -109,15 +106,15 @@ echo ""
 
 # Test 7: Column addition estimation
 run_test_with_output "column addition estimation" \
-    "$BINARY -d $PGDATABASE column information_schema.tables new_column VARCHAR(100) --nullable"
+    "$BINARY -d $PGDATABASE column pg_catalog.pg_class VARCHAR(100) --nullable"
 
 # Test 8: Index size estimation  
 run_test_with_output "index size estimation" \
-    "$BINARY -d $PGDATABASE index information_schema.tables table_name"
+    "$BINARY -d $PGDATABASE index pg_catalog.pg_class relnamespace,relname"
 
 # Test 9: Verbose logging
 echo "Testing verbose logging:"
-$BINARY -d "$PGDATABASE" -v table information_schema.tables 2>&1 | head -5
+$BINARY -d "$PGDATABASE" -v table pg_catalog.pg_class 2>&1 | head -5
 echo " PASS - verbose logging working"
 echo ""
 
@@ -125,7 +122,7 @@ echo ""
 if command -v psql >/dev/null 2>&1; then
     echo "Testing DSN connection method:"
     DSN="postgresql://$PGUSER:$PGPASSWORD@$PGHOST:$PGPORT/$PGDATABASE"
-    if $BINARY --dsn "$DSN" table information_schema.tables >/dev/null 2>&1; then
+    if $BINARY --dsn "$DSN" table pg_catalog.pg_class >/dev/null 2>&1; then
         echo " PASS - DSN connection successful"
     else
         echo " FAIL - DSN connection failed"

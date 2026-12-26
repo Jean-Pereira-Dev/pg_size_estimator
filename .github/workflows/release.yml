@@ -12,11 +12,11 @@ on:
         type: string
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  RELEASE_TAG: ${{ inputs.version || github.ref_name }}
 
 jobs:
   test:
@@ -26,7 +26,7 @@ jobs:
       image: rust:1.94-bullseye
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install build dependencies (Linux container)
         shell: bash
@@ -45,12 +45,13 @@ jobs:
             postgresql-client
         
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           components: clippy, rustfmt
           
       - name: Cache cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -67,8 +68,8 @@ jobs:
       - name: Run unit tests (no database required)
         run: cargo test --lib --all-features
         
-      - name: Run security validation tests
-        run: cargo test test_security_validation --all-features
+      - name: Run command-line tests
+        run: cargo test --bins --all-features
         
       - name: Run security audit
         run: |
@@ -102,7 +103,7 @@ jobs:
     
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install build dependencies (Linux container)
         shell: bash
@@ -129,7 +130,7 @@ jobs:
         shell: bash
         run: |
           # Extract version from tag (remove 'v' prefix)
-          TAG_VERSION="${{ github.ref_name }}"
+          TAG_VERSION="$RELEASE_TAG"
           BASE_VERSION="${TAG_VERSION#v}"
           
           # Read and increment build number for release
@@ -173,22 +174,10 @@ jobs:
           # Verify the change
           grep "^version = " Cargo.toml
           
-      - name: Commit build number increment
-        shell: bash
-        run: |
-          # Test if git commands work (not just if .git exists)
-          if git rev-parse --git-dir > /dev/null 2>&1; then
-            git config user.email "action@github.com" || true
-            git config user.name "GitHub Action" || true
-            git add build_number.txt || true
-            git commit -m "chore: increment build number to $BUILD_NUMBER for release $FULL_VERSION" || echo "No changes to commit"
-          else
-            echo "No git repo available; skipping build number commit"
-          fi
-          
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
           
       - name: Install cross-compilation tools (Linux)
@@ -207,7 +196,7 @@ jobs:
           fi
           
       - name: Cache cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -226,13 +215,12 @@ jobs:
           fi
           cargo build --release --target ${{ matrix.target }}
           
-      - name: Sign binary and create build info
+      - name: Create checksums and build info
         shell: bash
         run: |
           BINARY_PATH="target/${{ matrix.target }}/release/pg_size_estimator"
           
-          # Create signature and build info
-          echo " Creating signature for $BINARY_PATH"
+          echo " Creating checksums for $BINARY_PATH"
           
           # Generate checksums
           SHA256_HASH=$(sha256sum "$BINARY_PATH" | cut -d' ' -f1)
@@ -256,7 +244,7 @@ jobs:
           Cargo_Version: $(cargo --version)
           Build_Date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
           Git_Commit: ${{ github.sha }}
-          Git_Tag: ${{ github.ref_name }}
+          Git_Tag: $RELEASE_TAG
           
           [Security]
           SHA256: $SHA256_HASH
@@ -264,7 +252,7 @@ jobs:
           
           [Author]
           Name: Jean Pereira
-          Email: jean.pereira.gmx@gmail.com
+          Email: jean@jeanpereira.com
           Organization: PostgreSQL Tools
           EOF
           
@@ -303,10 +291,10 @@ jobs:
           cp target/${{ matrix.target }}/release/pg_size_estimator.buildinfo releases/${{ matrix.name }}.buildinfo
           
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.name }}
-          path: releases/${{ matrix.name }}
+          path: releases/
           retention-days: 7
 
   build_nonlinux:
@@ -326,13 +314,13 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup version with build number
         shell: bash
         run: |
           # Extract version from tag (remove 'v' prefix)
-          TAG_VERSION="${{ github.ref_name }}"
+          TAG_VERSION="$RELEASE_TAG"
           BASE_VERSION="${TAG_VERSION#v}"
 
           # Read and increment build number for release
@@ -369,26 +357,14 @@ jobs:
           echo " Updated Cargo.toml version to: $BASE_VERSION"
           grep "^version = " Cargo.toml
 
-      - name: Commit build number increment
-        shell: bash
-        run: |
-          # Test if git commands work (not just if .git exists)
-          if git rev-parse --git-dir > /dev/null 2>&1; then
-            git config user.email "action@github.com" || true
-            git config user.name "GitHub Action" || true
-            git add build_number.txt || true
-            git commit -m "chore: increment build number to $BUILD_NUMBER for release $FULL_VERSION" || echo "No changes to commit"
-          else
-            echo "No git repo available; skipping build number commit"
-          fi
-
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
 
       - name: Cache cargo dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
@@ -400,12 +376,12 @@ jobs:
         shell: bash
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Sign binary and create build info
+      - name: Create checksums and build info
         shell: bash
         run: |
           BINARY_PATH="target/${{ matrix.target }}/release/pg_size_estimator"
 
-          echo " Creating signature for $BINARY_PATH"
+          echo " Creating checksums for $BINARY_PATH"
           SHA256_HASH=$(sha256sum "$BINARY_PATH" | cut -d' ' -f1)
           MD5_HASH=$(md5sum "$BINARY_PATH" | cut -d' ' -f1)
 
@@ -426,7 +402,7 @@ jobs:
           Cargo_Version: $(cargo --version)
           Build_Date: $(date -u '+%Y-%m-%d %H:%M:%S UTC')
           Git_Commit: ${{ github.sha }}
-          Git_Tag: ${{ github.ref_name }}
+          Git_Tag: $RELEASE_TAG
 
           [Security]
           SHA256: $SHA256_HASH
@@ -434,7 +410,7 @@ jobs:
 
           [Author]
           Name: Jean Pereira
-          Email: jean.pereira.gmx@gmail.com
+          Email: jean@jeanpereira.com
           Organization: PostgreSQL Tools
           EOF
 
@@ -469,14 +445,16 @@ jobs:
           cp target/${{ matrix.target }}/release/pg_size_estimator.buildinfo releases/${{ matrix.name }}.buildinfo
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.name }}
-          path: releases/${{ matrix.name }}
+          path: releases/
           retention-days: 7
 
   release:
     name: Create GitHub Release
+    permissions:
+      contents: write
     needs: [build_linux, build_nonlinux]
     runs-on: ubuntu-latest
     container:
@@ -485,10 +463,10 @@ jobs:
     
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: releases/
           
@@ -544,7 +522,7 @@ jobs:
           ls -la *.sha256 2>/dev/null || echo "No .sha256 files found"
           
       - name: Create Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ github.event.inputs.version || github.ref_name }}
           name: PostgreSQL Size Estimator ${{ github.event.inputs.version || github.ref_name }}
@@ -556,14 +534,7 @@ jobs:
           body: |
             ## PostgreSQL Size Estimator ${{ github.event.inputs.version || github.ref_name }}
             
-            Enterprise PostgreSQL size estimator with partition awareness and security hardening.
-            
-            ### Features
-            - **Security Hardened**: SQL injection prevention, input validation, memory safety
-            - **Multi-Platform**: Linux (x86_64, aarch64), macOS (Intel, Apple Silicon)
-            - **Connection Flexibility**: DSN, Unix socket, and TCP connection support
-            - **Partition Aware**: Accurate size calculations for partitioned tables
-            - **Build Verification**: Signed binaries with build provenance and integrity checks
+            Predict PostgreSQL disk usage before you add a column, build an index or let a table grow.
             
             ### Downloads
             Choose the appropriate binary for your platform:
@@ -572,7 +543,7 @@ jobs:
             - **macOS Intel**: `pg_size_estimator-macos-x86_64`
             - **macOS Apple Silicon**: `pg_size_estimator-macos-aarch64`
             
-            ### Security & Verification
+            ### Verification
             Each binary includes:
             - **Build Information**: `.buildinfo` files with build details, git commit, and checksums
             - **Individual Checksums**: `.sha256` files for each binary

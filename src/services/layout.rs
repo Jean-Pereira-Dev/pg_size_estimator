@@ -1,0 +1,307 @@
+//! PostgreSQL page layout, as pure functions.
+//!
+//! The constants and rules mirror the server sources: `heaptuple.c`,
+//! `indextuple.c`, `hio.c`, `nbtsort.c` and `nbtdedup.c`. All sizes assume the
+//! default 8 kB page and 64-bit alignment.
+
+pub const PAGE: u64 = 8192;
+const PAGE_HEADER: u64 = 24;
+const LINE_POINTER: u64 = 4;
+const HEAP_TUPLE_HEADER: u64 = 23;
+const MAX_HEAP_TUPLES_PER_PAGE: u64 = 291;
+/// Rows wider than this are compressed or moved out of line (TOAST).
+pub const TOAST_THRESHOLD: u64 = 2032;
+const TOAST_POINTER: u64 = 18;
+const TOAST_CHUNK: u64 = 1996;
+const TOAST_CHUNKS_PER_PAGE: u64 = 4;
+
+const INDEX_TUPLE_HEADER: u64 = 8;
+const BTREE_USABLE: u64 = PAGE - PAGE_HEADER - 16;
+const BTREE_LEAF_FREE: u64 = PAGE / 10; // fillfactor 90
+const BTREE_INNER_FREE: u64 = PAGE * 30 / 100; // fillfactor 70
+/// Largest key a B-tree accepts.
+pub const BTREE_MAX_ITEM: u64 = 2704;
+/// Largest posting list written by CREATE INDEX.
+const POSTING_LIMIT: u64 = 812;
+const TID: u64 = 6;
+
+/// Storage properties of a type: `pg_type.typlen` and `typalign`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attr {
+    pub len: i16,
+    pub align: u64,
+}
+
+fn align_to(n: u64, a: u64) -> u64 {
+    n.div_ceil(a) * a
+}
+
+fn maxalign(n: u64) -> u64 {
+    align_to(n, 8)
+}
+
+/// Offset after storing a value. `size` includes the variable-length header.
+fn place(offset: u64, attr: Attr, size: u64) -> u64 {
+    if attr.len > 0 {
+        align_to(offset, attr.align) + attr.len as u64
+    } else if size <= 127 {
+        offset + size // one-byte header, stored unaligned
+    } else {
+        align_to(offset, attr.align) + size
+    }
+}
+
+/// Stored size of a variable-length value holding `payload` bytes.
+pub fn varlena_size(payload: u64) -> u64 {
+    if payload <= 126 {
+        payload + 1
+    } else {
+        payload + 4
+    }
+}
+
+/// Aligned size of a heap row. `None` marks a NULL.
+pub fn heap_tuple(attrs: &[Attr], sizes: &[Option<u64>]) -> u64 {
+    let has_null = sizes.iter().any(Option::is_none);
+    let bitmap = if has_null {
+        (attrs.len() as u64).div_ceil(8)
+    } else {
+        0
+    };
+    let start = maxalign(HEAP_TUPLE_HEADER + bitmap);
+    maxalign(fill(start, attrs, sizes))
+}
+
+/// Aligned size of a B-tree entry. `None` marks a NULL.
+pub fn index_tuple(attrs: &[Attr], sizes: &[Option<u64>]) -> u64 {
+    let start = if sizes.iter().any(Option::is_none) {
+        maxalign(INDEX_TUPLE_HEADER + 4)
+    } else {
+        INDEX_TUPLE_HEADER
+    };
+    maxalign(fill(start, attrs, sizes))
+}
+
+fn fill(start: u64, attrs: &[Attr], sizes: &[Option<u64>]) -> u64 {
+    attrs
+        .iter()
+        .zip(sizes)
+        .fold(start, |off, (attr, size)| match size {
+            Some(size) => place(off, *attr, *size),
+            None => off,
+        })
+}
+
+/// Average of tuple sizes, and whether they are all the same.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TupleSize {
+    pub avg: f64,
+    pub uniform: bool,
+}
+
+impl TupleSize {
+    pub fn of(sizes: &[u64]) -> Option<Self> {
+        let first = *sizes.first()?;
+        Some(Self {
+            avg: sizes.iter().sum::<u64>() as f64 / sizes.len() as f64,
+            uniform: sizes.iter().all(|s| *s == first),
+        })
+    }
+}
+
+/// Rows that fit on one heap page.
+pub fn heap_rows_per_page(tuple: TupleSize, fillfactor: u64) -> f64 {
+    let reserved = PAGE * (100 - fillfactor.clamp(10, 100)) / 100;
+    let usable = (PAGE - PAGE_HEADER - reserved) as f64;
+    let item = tuple.avg + LINE_POINTER as f64;
+    let rows = if tuple.uniform {
+        (usable / item).floor()
+    } else {
+        // On average half a row does not fit at the end of the page.
+        (usable - tuple.avg / 2.0) / item
+    };
+    rows.clamp(1.0, MAX_HEAP_TUPLES_PER_PAGE as f64)
+}
+
+pub fn heap_pages(rows: f64, tuple: TupleSize, fillfactor: u64) -> u64 {
+    (rows / heap_rows_per_page(tuple, fillfactor)).ceil() as u64
+}
+
+/// Whether adding a value of `size` pushes a row over the TOAST threshold, and
+/// the bytes one such value takes in the TOAST table, uncompressed.
+pub fn toast_bytes_per_value(size: u64) -> f64 {
+    let chunks = size.div_ceil(TOAST_CHUNK) as f64;
+    let page_share = size as f64 / (TOAST_CHUNK * TOAST_CHUNKS_PER_PAGE) as f64;
+    // Each chunk also has a 20-byte entry in the TOAST index (90% full).
+    page_share * PAGE as f64 + chunks * 22.4
+}
+
+pub fn toast_pointer_size() -> u64 {
+    TOAST_POINTER
+}
+
+/// Input for a B-tree estimate.
+#[derive(Debug, Clone, Copy)]
+pub struct BtreeKeys {
+    /// Rows with at least one non-NULL key column.
+    pub rows: f64,
+    /// Rows where every key column is NULL.
+    pub null_rows: f64,
+    /// Distinct keys among `rows`.
+    pub distinct: f64,
+    pub tuple: TupleSize,
+    /// Whether PostgreSQL can merge equal keys into posting lists.
+    pub dedup: bool,
+}
+
+/// Size of a B-tree as written by CREATE INDEX with the default fillfactor.
+pub fn btree_bytes(keys: BtreeKeys) -> u64 {
+    let total = keys.rows + keys.null_rows;
+    if total < 1.0 {
+        return PAGE; // metapage only
+    }
+    let null_tuple = maxalign(INDEX_TUPLE_HEADER + 4) as f64;
+    let leaf_space = (BTREE_USABLE - BTREE_LEAF_FREE) as f64;
+
+    let repeated = keys.rows > keys.distinct * 1.01 || keys.null_rows > 1.0;
+    let mut leaf = if keys.dedup && repeated {
+        let bytes = equal_keys_bytes(keys.rows, keys.distinct, keys.tuple.avg)
+            + equal_keys_bytes(keys.null_rows, 1.0, null_tuple);
+        (bytes / leaf_space).ceil()
+    } else if keys.tuple.uniform && keys.null_rows < 1.0 {
+        let per_page = (leaf_space / (keys.tuple.avg + LINE_POINTER as f64)).floor();
+        (total / per_page.max(1.0)).ceil()
+    } else {
+        let avg = (keys.rows * keys.tuple.avg + keys.null_rows * null_tuple) / total;
+        let item = avg + LINE_POINTER as f64;
+        let per_page = leaf_space / item - 0.5;
+        (total / per_page.max(1.0)).ceil()
+    };
+
+    // Inner pages hold one separator per child; a repeated key carries a row
+    // pointer as tie-breaker.
+    let tie_breaker = if repeated { 8.0 } else { 0.0 };
+    let separator = keys.tuple.avg + tie_breaker + LINE_POINTER as f64;
+    let fanout = ((BTREE_USABLE - BTREE_INNER_FREE) as f64 / separator)
+        .floor()
+        .max(2.0);
+    let mut pages = 1.0 + leaf;
+    while leaf > 1.0 {
+        leaf = (leaf / fanout).ceil();
+        pages += leaf;
+    }
+    pages as u64 * PAGE
+}
+
+/// Leaf bytes for `rows` entries spread evenly over `distinct` keys.
+fn equal_keys_bytes(rows: f64, distinct: f64, tuple: f64) -> f64 {
+    if rows < 1.0 {
+        return 0.0;
+    }
+    let distinct = distinct.clamp(1.0, rows);
+    let per_key = rows / distinct;
+    let low = per_key.floor();
+    let share = per_key - low;
+    distinct * ((1.0 - share) * posting_bytes(low, tuple) + share * posting_bytes(low + 1.0, tuple))
+}
+
+/// Leaf bytes for one key that occurs `count` times.
+fn posting_bytes(count: f64, tuple: f64) -> f64 {
+    let single = tuple + LINE_POINTER as f64;
+    let per_posting = ((POSTING_LIMIT as f64 - tuple) / TID as f64).floor();
+    if count < 2.0 || per_posting < 2.0 {
+        return count * single;
+    }
+    let posting = |tids: f64| {
+        if tids < 1.0 {
+            0.0
+        } else if tids < 2.0 {
+            single
+        } else {
+            maxalign((tuple + tids * TID as f64).ceil() as u64) as f64 + LINE_POINTER as f64
+        }
+    };
+    let full = (count / per_posting).floor();
+    full * posting(per_posting) + posting(count - full * per_posting)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INT8: Attr = Attr { len: 8, align: 8 };
+    const INT4: Attr = Attr { len: 4, align: 4 };
+    const BOOL: Attr = Attr { len: 1, align: 1 };
+    const TEXT: Attr = Attr { len: -1, align: 4 };
+
+    fn uniform(size: u64) -> TupleSize {
+        TupleSize::of(&[size]).unwrap()
+    }
+
+    #[test]
+    fn heap_rows_follow_alignment() {
+        assert_eq!(heap_tuple(&[INT8], &[Some(8)]), 32);
+        // A trailing int4 fits in existing padding only if there is some.
+        assert_eq!(heap_tuple(&[INT8, INT4], &[Some(8), Some(4)]), 40);
+        assert_eq!(
+            heap_tuple(&[INT8, INT4, BOOL], &[Some(8), Some(4), Some(1)]),
+            40
+        );
+        // Up to eight columns, the NULL bitmap fits in the header padding.
+        assert_eq!(heap_tuple(&[INT8, INT4], &[Some(8), None]), 32);
+        assert_eq!(heap_tuple(&[TEXT], &[Some(varlena_size(40))]), 72);
+    }
+
+    #[test]
+    fn long_text_uses_a_four_byte_aligned_header() {
+        assert_eq!(varlena_size(126), 127);
+        assert_eq!(varlena_size(127), 131);
+        assert_eq!(heap_tuple(&[BOOL, TEXT], &[Some(1), Some(131)]), 160);
+    }
+
+    #[test]
+    fn heap_size_matches_a_known_table() {
+        // create table t as select i::bigint from generate_series(1,100000) i
+        assert_eq!(heap_pages(100_000.0, uniform(32), 100), 443);
+    }
+
+    #[test]
+    fn unique_bigint_index_matches_a_known_index() {
+        let keys = BtreeKeys {
+            rows: 200_000.0,
+            null_rows: 0.0,
+            distinct: 200_000.0,
+            tuple: uniform(index_tuple(&[INT8], &[Some(8)])),
+            dedup: true,
+        };
+        assert_eq!(btree_bytes(keys), 551 * PAGE);
+    }
+
+    #[test]
+    fn repeated_keys_are_smaller_only_with_deduplication() {
+        let keys = BtreeKeys {
+            rows: 200_000.0,
+            null_rows: 0.0,
+            distinct: 5.0,
+            tuple: uniform(16),
+            dedup: true,
+        };
+        let without = BtreeKeys {
+            dedup: false,
+            ..keys
+        };
+        assert!(btree_bytes(keys) * 3 < btree_bytes(without) + PAGE * 10);
+    }
+
+    #[test]
+    fn empty_index_is_one_page() {
+        let keys = BtreeKeys {
+            rows: 0.0,
+            null_rows: 0.0,
+            distinct: 0.0,
+            tuple: uniform(16),
+            dedup: true,
+        };
+        assert_eq!(btree_bytes(keys), PAGE);
+    }
+}

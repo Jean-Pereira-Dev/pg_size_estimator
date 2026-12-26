@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use pg_size_estimator::config::database::DatabaseConfig;
+use pg_size_estimator::config::database::{ConnectionFlags, DatabaseConfig};
 use pg_size_estimator::services::database_service::DatabaseService;
 use std::env;
 use std::process::Command;
@@ -51,79 +51,15 @@ pub fn schema_cleanup_guard(schema: &str) -> SchemaCleanupGuard {
     }
 }
 
-fn config_from_env() -> DatabaseConfig {
-    DatabaseConfig {
-        dbname: env::var("PGDATABASE").unwrap_or_else(|_| "dev_test".to_string()),
-        host: env::var("PGHOST").unwrap_or_else(|_| "localhost".to_string()),
-        port: env::var("PGPORT")
-            .unwrap_or_else(|_| "5432".to_string())
-            .parse()
-            .unwrap_or(5432),
-        user: env::var("PGUSER").unwrap_or_else(|_| "dev_test".to_string()),
-        password: env::var("PGPASSWORD").unwrap_or_else(|_| "dev_test".to_string()),
-        dsn: env::var("DATABASE_URL").ok(),
-        socket: None,
-        schema: None,
-    }
-}
-
+/// Connects to the server named by the PG* variables, and to no other: these
+/// tests create and drop schemas.
 pub async fn connect_required() -> Result<DatabaseService, Box<dyn std::error::Error>> {
-    let env_cfg = config_from_env();
-
-    let mut candidates = vec![env_cfg.clone()];
-
-    if env_cfg.dsn.is_none() {
-        candidates.push(DatabaseConfig {
-            dbname: "dev_test".to_string(),
-            host: "localhost".to_string(),
-            port: 5432,
-            user: "dev_test".to_string(),
-            password: "dev_test".to_string(),
-            dsn: None,
-            socket: None,
-            schema: None,
-        });
-
-        candidates.push(DatabaseConfig {
-            dbname: "postgres".to_string(),
-            host: "localhost".to_string(),
-            port: 5432,
-            user: "postgres".to_string(),
-            password: "postgres".to_string(),
-            dsn: None,
-            socket: None,
-            schema: None,
-        });
-
-        candidates.push(DatabaseConfig {
-            dbname: "postgres".to_string(),
-            host: "localhost".to_string(),
-            port: 5432,
-            user: "postgres".to_string(),
-            password: "".to_string(),
-            dsn: None,
-            socket: None,
-            schema: None,
-        });
-    }
-
-    let mut errors = Vec::new();
-
-    for cfg in candidates {
-        match DatabaseService::connect(cfg.clone()).await {
-            Ok(db) => return Ok(db),
-            Err(e) => {
-                errors.push(format!(
-                    "host={} port={} db={} user={}: {}",
-                    cfg.host, cfg.port, cfg.dbname, cfg.user, e
-                ));
-            }
-        }
-    }
-
-    Err(format!(
-        "Database connection is required for this test. Tried multiple configs and failed: {}",
-        errors.join(" | ")
-    )
-    .into())
+    let cfg = DatabaseConfig::resolve(ConnectionFlags::default(), |name| {
+        env::var(name).ok().or_else(|| match name {
+            "PGDATABASE" | "PGUSER" | "PGPASSWORD" => Some("dev_test".into()),
+            "PGHOST" => Some("localhost".into()),
+            _ => None,
+        })
+    })?;
+    Ok(DatabaseService::connect(cfg).await?)
 }

@@ -1,6 +1,5 @@
 # Rust/Cargo build artifacts
 /target/
-/Cargo.lock
 
 # IDE and editor files
 .vscode/
@@ -42,14 +41,6 @@ security_report.html
 *.log
 logs/
 
-# Lock files for fetch operations
-fetch..lock
-status..lock
-
 # Binary releases
 releases/
 dist/
-
-# Embedded git repositories (submodules)
-fetch/
-status/

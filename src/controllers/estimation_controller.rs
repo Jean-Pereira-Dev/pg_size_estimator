@@ -1,283 +1,797 @@
-//! Controller: validates inputs, coordinates DB and estimation services.
+//! Turns catalog facts and the page model into estimates.
 
-use crate::models::estimation::{EstimationOutput, NewColumnAssumption};
-use crate::services::{database_service::DatabaseService, estimation_service::EstimationService};
+use crate::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
+use crate::models::relation::{Column, ColumnStats, Relation, Storage, TypeInfo};
+use crate::services::database_service::{DatabaseService, StatsMap, WidthSample};
+use crate::services::layout::{self, Attr, BtreeKeys, TupleSize, PAGE};
 use crate::utils::error::AppError;
 use serde_json::json;
 
 pub struct EstimationController {
     db: DatabaseService,
-    est: EstimationService,
+    exact_count: bool,
+}
+
+/// Row counts, one per storage relation.
+struct RowCounts {
+    per_storage: Vec<f64>,
+    total: f64,
+}
+
+/// Stored size of a value that does not exist yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Width {
+    low: u64,
+    typical: u64,
+    high: u64,
+    confidence: Confidence,
+}
+
+impl Width {
+    fn exact(size: u64) -> Self {
+        Self {
+            low: size,
+            typical: size,
+            high: size,
+            confidence: Confidence::High,
+        }
+    }
+}
+
+/// Collects what an estimate depends on.
+struct Basis {
+    confidence: Confidence,
+    assumptions: Vec<String>,
+}
+
+impl Basis {
+    fn new() -> Self {
+        Self {
+            confidence: Confidence::High,
+            assumptions: Vec::new(),
+        }
+    }
+
+    fn assume(&mut self, at_most: Confidence, text: impl Into<String>) {
+        self.confidence = self.confidence.min(at_most);
+        self.assumptions.push(text.into());
+    }
 }
 
 impl EstimationController {
-    pub fn new(db: DatabaseService, est: EstimationService) -> Self {
-        Self { db, est }
+    pub fn new(db: DatabaseService) -> Self {
+        Self {
+            db,
+            exact_count: false,
+        }
     }
 
-    /// Get reference to the database service for validation purposes
+    /// Count rows with `count(*)` instead of using planner statistics.
+    pub fn with_exact_count(mut self, exact: bool) -> Self {
+        self.exact_count = exact;
+        self
+    }
+
     pub fn db_service(&self) -> &DatabaseService {
         &self.db
     }
 
-    /// Get reference to the estimation service for validation purposes
-    pub fn estimation_service(&self) -> &EstimationService {
-        &self.est
-    }
-
-    pub async fn estimate_table_size(
-        &mut self,
-        table_name: &str,
-    ) -> Result<EstimationOutput, AppError> {
-        self.validate_identifier(table_name)?;
-        let cols = self.db.get_columns(table_name).await?;
-        let is_part = self.db.is_partitioned(table_name).await?;
-        let pc = self.db.partition_count(table_name).await?;
-        let rows = self.db.get_row_count_estimate(table_name).await?;
-        let size = self.db.total_relation_size(table_name).await?;
-        let table =
-            crate::models::table::Table::new(table_name.to_string(), cols, rows, is_part, pc);
-
+    pub async fn estimate_table_size(&self, name: &str) -> Result<EstimationOutput, AppError> {
+        let rel = self.db.relation(name).await?;
+        require_kind(&rel, "rpmt", "a table")?;
+        let rows: Option<f64> = if self.exact_count {
+            let mut total = 0.0;
+            for s in &rel.storage {
+                total += self.db.exact_count(s).await?;
+            }
+            Some(total)
+        } else {
+            rel.storage.iter().map(|s| s.rows).sum()
+        };
+        let mut notes = if rel.is_partitioned() {
+            format!(
+                "Partitioned table with {} partitions.",
+                rel.partition_count()
+            )
+        } else {
+            "Non-partitioned table.".to_string()
+        };
+        notes.push_str(" Size reported by PostgreSQL, including indexes and TOAST.");
+        if rows.is_none() {
+            notes.push_str(" The row count is unknown because the table was never analyzed.");
+        }
         Ok(EstimationOutput {
-            object: format!("table {}", table.name),
-            estimated_size_bytes: size as u64,
-            notes: if table.is_partitioned {
-                format!(
-                    "Partitioned table with {} partitions (row_count estimate from reltuples)",
-                    table.partition_count
-                )
-            } else {
-                "Non-partitioned table".to_string()
-            },
-            details: json!({ "row_count_estimate": table.row_count, "partitioned": table.is_partitioned, "partitions": table.partition_count }),
+            object: format!("table {}", rel.name),
+            estimated_size_bytes: rel.total_bytes,
+            confidence: Confidence::Measured,
+            notes,
+            assumptions: vec![],
+            details: json!({
+                "row_count_estimate": rows.map(|r| r as u64),
+                "partitioned": rel.is_partitioned(),
+                "partitions": rel.partition_count(),
+                "index_bytes": index_bytes(&rel),
+            }),
         })
     }
 
+    /// Heap size the page model predicts for a table as it stands, without bloat.
+    pub async fn model_heap_size(&self, name: &str) -> Result<u64, AppError> {
+        let rel = self.db.relation(name).await?;
+        let mut basis = Basis::new();
+        let stats = self.db.stats(&rel).await?;
+        let columns: Vec<&Column> = rel.columns.iter().collect();
+        let widths = self.widths(&rel, &columns, &stats, &mut basis).await?;
+        let attrs: Vec<Attr> = columns.iter().map(|c| c.ty.attr).collect();
+        let tuple = tuple_size(widths.iter().map(|w| layout::heap_tuple(&attrs, w)));
+        let rows = self.rows(&rel, tuple, &mut basis).await?;
+        Ok(heap_bytes(&rel, &rows, tuple))
+    }
+
     pub async fn estimate_add_column(
-        &mut self,
-        table_name: &str,
+        &self,
+        table: &str,
         column_type: &str,
         nullable: bool,
         assumption: NewColumnAssumption,
-        avg_len: Option<u32>,
+        avg_length: Option<u32>,
     ) -> Result<EstimationOutput, AppError> {
-        self.validate_identifier(table_name)?;
-        self.validate_type(column_type)?;
+        let rel = self.db.relation(table).await?;
+        require_kind(&rel, "rp", "a table")?;
+        let ty = self.db.type_by_name(column_type).await?;
+        let mut basis = Basis::new();
+        let width = new_value_width(&ty, column_type, avg_length, &mut basis)?;
 
-        let cols = self.db.get_columns(table_name).await?;
-        let is_part = self.db.is_partitioned(table_name).await?;
-        let pc = self.db.partition_count(table_name).await?;
-        let rows = self.db.get_row_count_estimate(table_name).await?;
-        let table =
-            crate::models::table::Table::new(table_name.to_string(), cols, rows, is_part, pc);
+        let stats = self.db.stats(&rel).await?;
+        let columns: Vec<&Column> = rel.columns.iter().collect();
+        let sample = self.widths(&rel, &columns, &stats, &mut basis).await?;
+        let mut attrs: Vec<Attr> = columns.iter().map(|c| c.ty.attr).collect();
+        let before = tuple_size(sample.iter().map(|w| layout::heap_tuple(&attrs, w)));
+        let rows = self.rows(&rel, before, &mut basis).await?;
+        let old_heap = heap_bytes(&rel, &rows, before);
 
-        let (immediate, eventual) =
-            self.est
-                .estimate_add_column_total(&table, column_type, nullable, assumption, avg_len);
-        let note = match assumption {
-            NewColumnAssumption::Nulls => "Metadata-only DDL on supported versions; no immediate disk growth. Eventual growth when rows updated/inserted.".to_string(),
-            NewColumnAssumption::Filled => "Assuming existing rows receive non-NULL values, full disk growth accounted immediately.".to_string(),
+        attrs.push(ty.attr);
+        // Heap and TOAST bytes once every row holds a value of `size`.
+        let filled = |size: u64| -> (u64, bool) {
+            let mut toasted = 0usize;
+            let after = tuple_size(sample.iter().map(|w| {
+                let mut row = w.clone();
+                row.push(Some(size));
+                let whole = layout::heap_tuple(&attrs, &row);
+                let pointer = layout::toast_pointer_size();
+                if ty.attr.len < 0 && whole > layout::TOAST_THRESHOLD && size > pointer {
+                    toasted += 1;
+                    row.pop();
+                    row.push(Some(pointer));
+                    layout::heap_tuple(&attrs, &row)
+                } else {
+                    whole
+                }
+            }));
+            let share = toasted as f64 / sample.len().max(1) as f64;
+            let toast = rows.total * share * layout::toast_bytes_per_value(size);
+            (heap_bytes(&rel, &rows, after) + toast as u64, toasted > 0)
+        };
+        let growth = |size| filled(size).0.saturating_sub(old_heap);
+
+        let (new_heap, toasted) = filled(width.typical);
+        if toasted {
+            basis.assume(
+                Confidence::Low,
+                "values are large enough for TOAST; compression is not modelled, so the real size may be much smaller",
+            );
+        }
+        let eventual = growth(width.typical);
+        // UPDATE writes a new version of every row and index entry; the old
+        // ones stay until vacuum.
+        let peak = if rows.total > 0.0 {
+            new_heap + index_bytes(&rel)
+        } else {
+            0
+        };
+        let immediate = match assumption {
+            NewColumnAssumption::Nulls => 0,
+            NewColumnAssumption::Filled => eventual,
+        };
+        let notes = match assumption {
+            NewColumnAssumption::Nulls => {
+                "Adding the column changes only the catalog, so nothing grows at first. The estimate is the growth once every row has a value."
+            }
+            NewColumnAssumption::Filled => {
+                "Growth when every existing row gets a value and old row versions are gone."
+            }
         };
 
         Ok(EstimationOutput {
-            object: format!("table {} add column {}", table.name, column_type),
+            object: format!("table {} add column {}", rel.name, column_type),
             estimated_size_bytes: eventual,
-            notes: note,
+            confidence: basis.confidence,
+            notes: notes.into(),
+            assumptions: basis.assumptions,
             details: json!({
-                "rows": table.row_count, "partitioned": table.is_partitioned, "partitions": table.partition_count,
-                "per_row_bytes": self.est.estimate_add_column_per_row(&table, column_type, nullable, avg_len),
-                "immediate_increase_bytes": immediate, "eventual_increase_bytes": eventual,
-                "nullable": nullable, "assumption": format!("{assumption:?}"), "avg_length_hint": avg_len
+                "rows": rows.total as u64,
+                "partitioned": rel.is_partitioned(),
+                "partitions": rel.partition_count(),
+                "per_row_bytes": per_row(eventual, rows.total),
+                "immediate_increase_bytes": immediate,
+                "eventual_increase_bytes": eventual,
+                "eventual_increase_low_bytes": growth(width.low),
+                "eventual_increase_high_bytes": growth(width.high),
+                "backfill_peak_increase_bytes": peak,
+                "value_bytes": width.typical,
+                "nullable": nullable,
+                "assumption": format!("{assumption:?}"),
+                "avg_length_hint": avg_length,
             }),
         })
     }
 
     pub async fn estimate_create_index(
-        &mut self,
-        table_name: &str,
+        &self,
+        table: &str,
         columns: &[String],
     ) -> Result<EstimationOutput, AppError> {
-        self.validate_identifier(table_name)?;
-        if columns.is_empty() {
+        if columns.is_empty() || columns.len() > 32 {
             return Err(AppError::Validation(
-                "At least one column required for index".into(),
+                "an index needs between 1 and 32 columns".into(),
             ));
         }
-        let cols = self.db.get_columns(table_name).await?;
-        let is_part = self.db.is_partitioned(table_name).await?;
-        let pc = self.db.partition_count(table_name).await?;
-        let rows = self.db.get_row_count_estimate(table_name).await?;
-        let table =
-            crate::models::table::Table::new(table_name.to_string(), cols, rows, is_part, pc);
+        let mut rel = self.db.relation(table).await?;
+        require_kind(&rel, "rpm", "a table or materialized view")?;
+        if !rel.is_partitioned() {
+            // Tables that merely inherit are not covered by the index.
+            let oid = rel.oid;
+            rel.storage.retain(|s| s.oid == oid);
+        }
+        let mut keys = Vec::new();
+        for name in columns {
+            let column = rel.column(name).ok_or_else(|| {
+                AppError::Validation(format!("column '{name}' not found in {}", rel.name))
+            })?;
+            if column.ty.btree_dedup.is_none() {
+                return Err(AppError::Validation(format!(
+                    "type {} of column '{}' cannot be used in a B-tree index",
+                    column.ty.name, column.name
+                )));
+            }
+            keys.push(column);
+        }
 
-        let mut per_key = 0u64;
-        for c in columns {
-            let col = table
-                .get_column(c)
-                .ok_or_else(|| AppError::Validation(format!("Column '{}' not found", c)))?;
-            per_key += self.est.estimate_type_width(
-                &table,
-                &col.data_type,
-                col.char_max_len.map(|v| v as u32),
+        let mut basis = Basis::new();
+        let stats = self.db.stats(&rel).await?;
+        let sample = self.widths(&rel, &keys, &stats, &mut basis).await?;
+        let attrs: Vec<Attr> = keys.iter().map(|c| c.ty.attr).collect();
+        let null_only = sample
+            .iter()
+            .filter(|r| r.iter().all(Option::is_none))
+            .count() as f64
+            / sample.len().max(1) as f64;
+        let sizes: Vec<u64> = sample
+            .iter()
+            .filter(|r| r.iter().any(Option::is_some))
+            .map(|r| layout::index_tuple(&attrs, r))
+            .collect();
+        let tuple = tuple_size(sizes.iter().copied());
+        if sizes.iter().any(|s| *s > layout::BTREE_MAX_ITEM) {
+            basis.assume(
+                Confidence::Low,
+                "some values exceed the B-tree limit of 2704 bytes; CREATE INDEX fails unless they compress",
+            );
+        } else if tuple.avg > 512.0 {
+            basis.assume(
+                Confidence::Medium,
+                "long keys may be compressed in the index, which is not modelled",
             );
         }
 
-        let total_rows = table.row_count.max(0) as u64;
-        let (idx_size, note) = if table.is_partitioned && table.partition_count > 0 {
-            // Using manual ceiling division for compatibility and explicitness
-            #[allow(clippy::manual_div_ceil)]
-            let per_part_rows =
-                (total_rows + table.partition_count as u64 - 1) / table.partition_count as u64;
-            let per_part_size = self.est.estimate_btree_index(per_key, per_part_rows);
-            let total = per_part_size.saturating_mul(table.partition_count as u64);
-            (
-                total,
-                format!(
-                    "Partitioned: {} partitions, per-part rows ~{}",
-                    table.partition_count, per_part_rows
-                ),
-            )
-        } else {
-            (
-                self.est.estimate_btree_index(per_key, total_rows),
-                "Non-partitioned".to_string(),
-            )
-        };
+        let heap_tuple = self.whole_row_size(&rel, &stats).await?;
+        let rows = self.rows(&rel, heap_tuple, &mut basis).await?;
+        let dedup = keys.iter().all(|c| c.ty.btree_dedup == Some(true));
+
+        let mut size = 0;
+        let mut guessed_distinct = false;
+        let mut combined = false;
+        for (storage, count) in rel.storage.iter().zip(&rows.per_storage) {
+            let column_stats: Vec<Option<&ColumnStats>> = keys
+                .iter()
+                .map(|c| stats.get(&(storage.oid, c.name.clone())))
+                .collect();
+            let null_share = match column_stats[..] {
+                [Some(s)] => s.null_frac,
+                _ => null_only,
+            };
+            let null_rows = (count * null_share).round();
+            let key_rows = count - null_rows;
+            let mut distinct = 1.0;
+            let mut unique = false;
+            for s in &column_stats {
+                let d = match s {
+                    Some(s) if s.n_distinct < 0.0 => -s.n_distinct * count,
+                    Some(s) if s.n_distinct > 0.0 => {
+                        s.n_distinct
+                            + if keys.len() > 1 && s.null_frac > 0.0 {
+                                1.0
+                            } else {
+                                0.0
+                            }
+                    }
+                    _ => {
+                        guessed_distinct |= *count > 0.0;
+                        *count
+                    }
+                };
+                unique |= d >= key_rows * 0.99;
+                distinct *= d.max(1.0);
+            }
+            combined |= keys.len() > 1 && !unique;
+            size += layout::btree_bytes(BtreeKeys {
+                rows: key_rows,
+                null_rows,
+                distinct: distinct.min(key_rows),
+                tuple,
+                dedup,
+            });
+        }
+        if dedup && guessed_distinct {
+            basis.assume(
+                Confidence::Low,
+                "no statistics on repeated values, so every key is assumed unique; run ANALYZE",
+            );
+        } else if dedup && combined {
+            basis.assume(
+                Confidence::Medium,
+                "values of the key columns are assumed to be independent of each other",
+            );
+        }
 
         Ok(EstimationOutput {
-            object: format!("index on {} ({})", table.name, columns.join(", ")),
-            estimated_size_bytes: idx_size,
-            notes: note,
-            details: serde_json::json!({ "rows": total_rows, "partitioned": table.is_partitioned, "partitions": table.partition_count, "per_key_bytes": per_key, "btree_page_size": 8192 }),
+            object: format!("index on {} ({})", rel.name, columns.join(", ")),
+            estimated_size_bytes: size,
+            confidence: basis.confidence,
+            notes: if rel.is_partitioned() {
+                format!("Total for {} partitions.", rel.partition_count())
+            } else {
+                "B-tree with the default fillfactor, as written by CREATE INDEX.".into()
+            },
+            assumptions: basis.assumptions,
+            details: json!({
+                "rows": rows.total as u64,
+                "partitioned": rel.is_partitioned(),
+                "partitions": rel.partition_count(),
+                "per_key_bytes": tuple.avg.round() as u64,
+                "deduplication": dedup,
+                "btree_page_size": PAGE,
+            }),
         })
     }
 
     pub async fn estimate_view(
-        &mut self,
-        view_name: &str,
+        &self,
+        name: &str,
         materialized: bool,
     ) -> Result<EstimationOutput, AppError> {
-        self.validate_identifier(view_name)?;
-        if materialized {
-            let size = self.db.total_relation_size(view_name).await.unwrap_or(0) as u64;
-            return Ok(EstimationOutput {
-                object: format!("materialized view {}", view_name),
-                estimated_size_bytes: size,
-                notes: "Reported size if exists; otherwise 0".to_string(),
-                details: serde_json::json!({}),
-            });
+        let rel = self.db.relation(name).await?;
+        require_kind(&rel, "vm", "a view")?;
+        let is_materialized = rel.kind == 'm';
+        if materialized && !is_materialized {
+            return Err(AppError::Validation(format!(
+                "'{name}' is a regular view, not a materialized view"
+            )));
         }
+        let (object, notes) = if is_materialized {
+            (
+                format!("materialized view {name}"),
+                "Size reported by PostgreSQL, including indexes and TOAST.",
+            )
+        } else {
+            (
+                format!("view {name}"),
+                "Regular views store only their definition, not data.",
+            )
+        };
         Ok(EstimationOutput {
-            object: format!("view {}", view_name),
-            estimated_size_bytes: 0,
-            notes: "Regular views store metadata only; data is not stored.".to_string(),
-            details: serde_json::json!({}),
+            object,
+            estimated_size_bytes: rel.total_bytes,
+            confidence: Confidence::Measured,
+            notes: notes.into(),
+            assumptions: vec![],
+            details: json!({}),
         })
     }
 
     pub async fn estimate_growth(
-        &mut self,
-        table_name: &str,
+        &self,
+        table: &str,
         timestamp_column: &str,
         lookback_days: u32,
         years: u32,
     ) -> Result<EstimationOutput, AppError> {
-        self.validate_identifier(table_name)?;
-        self.validate_identifier(timestamp_column)?;
-        if lookback_days == 0 {
+        if lookback_days == 0 || years == 0 {
             return Err(AppError::Validation(
-                "lookback days must be greater than 0".to_string(),
+                "lookback days and years must be greater than 0".into(),
             ));
         }
-        if years == 0 {
-            return Err(AppError::Validation(
-                "years must be greater than 0".to_string(),
-            ));
+        let rel = self.db.relation(table).await?;
+        require_kind(&rel, "rp", "a table")?;
+        let column = rel.column(timestamp_column).ok_or_else(|| {
+            AppError::Validation(format!(
+                "column '{timestamp_column}' not found in {}",
+                rel.name
+            ))
+        })?;
+        if !(column.ty.name.starts_with("timestamp") || column.ty.name == "date") {
+            return Err(AppError::Validation(format!(
+                "column '{}' is {}, not a date or timestamp",
+                column.name, column.ty.name
+            )));
         }
 
-        let current_size = self.db.total_relation_size(table_name).await? as u64;
-        let (window_rows, window_bytes) = self
-            .db
-            .growth_window_stats(table_name, timestamp_column, lookback_days)
-            .await?;
+        let mut basis = Basis::new();
+        let stats = self.db.stats(&rel).await?;
+        let tuple = self.whole_row_size(&rel, &stats).await?;
+        let rows = self.rows(&rel, tuple, &mut basis).await?;
+        let (window_rows, window_bytes) =
+            self.db.growth_window(&rel, column, lookback_days).await?;
 
-        let days = years as u64 * 365;
-        let daily_rows = if lookback_days > 0 {
-            (window_rows.max(0) as f64) / lookback_days as f64
+        // Charge each new row its share of the whole table: heap, indexes, TOAST.
+        let known_rows = rows.total.max(window_rows as f64);
+        let bytes_per_row = if known_rows > 0.0 {
+            rel.total_bytes as f64 / known_rows
         } else {
             0.0
         };
-        let daily_bytes = if lookback_days > 0 {
-            (window_bytes.max(0) as f64) / lookback_days as f64
-        } else {
-            0.0
-        };
-
-        let projected_rows = (daily_rows * days as f64).round() as u64;
-        let projected_growth = (daily_bytes * days as f64).round() as u64;
-        let projected_total = current_size.saturating_add(projected_growth);
-
-        let notes = if window_rows <= 0 {
-            "No rows found in lookback window; projection is zero growth.".to_string()
-        } else {
-            "Projection based on recent growth window using timestamp filter.".to_string()
-        };
+        let days = f64::from(years) * 365.0;
+        let daily_rows = window_rows as f64 / f64::from(lookback_days);
+        let daily_bytes = daily_rows * bytes_per_row;
+        let growth = (daily_bytes * days).round() as u64;
+        let total = rel.total_bytes.saturating_add(growth);
+        basis.assume(
+            Confidence::Medium,
+            format!("the last {lookback_days} days are typical, and no rows are deleted"),
+        );
+        basis.assume(
+            Confidence::Medium,
+            format!(
+                "'{}' records when a row was inserted; if it also changes on update, growth is overestimated",
+                column.name
+            ),
+        );
 
         Ok(EstimationOutput {
-            object: format!(
-                "growth forecast for {} using {}",
-                table_name, timestamp_column
-            ),
-            estimated_size_bytes: projected_total,
-            notes,
-            details: serde_json::json!({
-                "current_size_bytes": current_size,
+            object: format!("growth forecast for {} using {}", rel.name, column.name),
+            estimated_size_bytes: total,
+            confidence: basis.confidence,
+            notes: if window_rows == 0 {
+                "No rows in the lookback window, so no growth is projected.".into()
+            } else {
+                format!("Projected total size after {years} year(s).")
+            },
+            assumptions: basis.assumptions,
+            details: json!({
+                "current_size_bytes": rel.total_bytes,
                 "lookback_days": lookback_days,
-                "window_rows": window_rows.max(0),
-                "window_bytes": window_bytes.max(0),
+                "window_rows": window_rows,
+                "window_bytes": window_bytes,
+                "bytes_per_row_on_disk": bytes_per_row.round() as u64,
                 "daily_rows_avg": daily_rows,
                 "daily_bytes_avg": daily_bytes,
                 "projection_years": years,
-                "projected_rows_next_period": projected_rows,
-                "projected_growth_bytes": projected_growth,
-                "projected_total_bytes": projected_total
+                "projected_rows_next_period": (daily_rows * days).round() as u64,
+                "projected_growth_bytes": growth,
+                "projected_total_bytes": total,
             }),
         })
     }
 
     pub async fn estimate_environment(
-        &mut self,
-        table_name: Option<&str>,
+        &self,
+        table: Option<&str>,
     ) -> Result<EstimationOutput, AppError> {
-        if let Some(table) = table_name {
-            self.validate_identifier(table)?;
-        }
-
-        let details = self.db.environment_factors(table_name).await?;
         Ok(EstimationOutput {
-            object: match table_name {
-                Some(table) => format!("environment factors for {}", table),
-                None => "environment factors".to_string(),
+            object: match table {
+                Some(t) => format!("environment factors for {t}"),
+                None => "environment factors".into(),
             },
             estimated_size_bytes: 0,
-            notes: "Inspection output: filesystem and PostgreSQL settings that may affect observed sizes and prediction behavior.".to_string(),
-            details,
+            confidence: Confidence::Measured,
+            notes: "Settings that affect observed sizes.".into(),
+            assumptions: vec![],
+            details: self.db.environment(table).await?,
         })
     }
 
-    fn validate_identifier(&self, ident: &str) -> Result<(), AppError> {
-        if ident.trim().is_empty() {
-            return Err(AppError::Validation("Name cannot be empty".into()));
+    /// Average row size over all columns, for tables without a row count.
+    async fn whole_row_size(
+        &self,
+        rel: &Relation,
+        stats: &StatsMap,
+    ) -> Result<TupleSize, AppError> {
+        if self.exact_count || rel.storage.iter().all(|s| s.rows.is_some()) {
+            return Ok(tuple_size(std::iter::empty())); // not needed
         }
-        if ident.contains(';') || ident.contains("--") || ident.contains("/*") {
-            return Err(AppError::Validation("Invalid characters".into()));
-        }
-        Ok(())
+        let columns: Vec<&Column> = rel.columns.iter().collect();
+        let attrs: Vec<Attr> = columns.iter().map(|c| c.ty.attr).collect();
+        let sample = self.widths(rel, &columns, stats, &mut Basis::new()).await?;
+        Ok(tuple_size(
+            sample.iter().map(|w| layout::heap_tuple(&attrs, w)),
+        ))
     }
-    fn validate_type(&self, t: &str) -> Result<(), AppError> {
-        if t.trim().is_empty() {
-            return Err(AppError::Validation("Type cannot be empty".into()));
+
+    async fn rows(
+        &self,
+        rel: &Relation,
+        tuple: TupleSize,
+        basis: &mut Basis,
+    ) -> Result<RowCounts, AppError> {
+        let mut per_storage = Vec::with_capacity(rel.storage.len());
+        let mut never_analyzed = 0;
+        for s in &rel.storage {
+            per_storage.push(if self.exact_count {
+                self.db.exact_count(s).await?
+            } else if let Some(rows) = s.rows {
+                rows
+            } else {
+                never_analyzed += 1;
+                (s.pages as f64 * layout::heap_rows_per_page(tuple, s.fillfactor)).round()
+            });
         }
-        Ok(())
+        if never_analyzed > 0 {
+            basis.assume(
+                Confidence::Low,
+                format!(
+                    "{never_analyzed} table(s) or partition(s) were never analyzed, so the row count is derived from their size; run ANALYZE or use --exact-count"
+                ),
+            );
+        }
+        let total: f64 = per_storage.iter().sum();
+        if total == 0.0 {
+            basis.assume(Confidence::High, "the table is empty");
+        }
+        Ok(RowCounts { per_storage, total })
+    }
+
+    /// Stored widths per row: sampled, else from statistics, else from types.
+    async fn widths(
+        &self,
+        rel: &Relation,
+        columns: &[&Column],
+        stats: &StatsMap,
+        basis: &mut Basis,
+    ) -> Result<WidthSample, AppError> {
+        if let Some(sample) = self.db.sample_widths(rel, columns).await? {
+            return Ok(sample);
+        }
+        let largest = rel.storage.iter().max_by_key(|s| s.pages);
+        let mut from_types = Vec::new();
+        let mut known = Vec::new();
+        for c in columns {
+            let s = largest.and_then(|s: &Storage| stats.get(&(s.oid, c.name.clone())));
+            known.push(match s {
+                Some(s) => (s.avg_width.max(1) as u64, s.null_frac),
+                None => {
+                    if c.ty.attr.len < 0 {
+                        from_types.push(c.name.as_str());
+                    }
+                    (stored_width(&c.ty, c.typmod).typical, 0.0)
+                }
+            });
+        }
+        if largest.is_some_and(|s| s.pages > 0) {
+            if from_types.is_empty() {
+                basis.assume(
+                    Confidence::Medium,
+                    "rows could not be sampled, so average widths come from planner statistics",
+                );
+            } else {
+                basis.assume(
+                    Confidence::Low,
+                    format!(
+                        "widths of {} are guessed from their types, because neither rows nor statistics are readable",
+                        from_types.join(", ")
+                    ),
+                );
+            }
+        }
+        // Spread the NULLs of each column independently over synthetic rows.
+        Ok((0..1000u64)
+            .map(|row| {
+                known
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (width, null_frac))| {
+                        let point = (row * 617 + i as u64 * 389) % 1000;
+                        (point as f64 / 1000.0 >= *null_frac).then_some(*width)
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+}
+
+fn require_kind(rel: &Relation, kinds: &str, wanted: &str) -> Result<(), AppError> {
+    if kinds.contains(rel.kind) {
+        return Ok(());
+    }
+    let actual = match rel.kind {
+        'v' => "a view",
+        'm' => "a materialized view",
+        'r' | 'p' => "a table",
+        'i' | 'I' => "an index",
+        'S' => "a sequence",
+        'f' => "a foreign table",
+        _ => "another kind of object",
+    };
+    Err(AppError::Validation(format!(
+        "'{}' is {actual}, not {wanted}",
+        rel.name
+    )))
+}
+
+fn index_bytes(rel: &Relation) -> u64 {
+    rel.storage.iter().map(|s| s.index_bytes).sum()
+}
+
+fn tuple_size(sizes: impl Iterator<Item = u64>) -> TupleSize {
+    let sizes: Vec<u64> = sizes.collect();
+    TupleSize::of(&sizes).unwrap_or(TupleSize {
+        avg: 24.0,
+        uniform: true,
+    })
+}
+
+fn heap_bytes(rel: &Relation, rows: &RowCounts, tuple: TupleSize) -> u64 {
+    rel.storage
+        .iter()
+        .zip(&rows.per_storage)
+        .map(|(s, r)| layout::heap_pages(*r, tuple, s.fillfactor) * PAGE)
+        .sum()
+}
+
+fn per_row(bytes: u64, rows: f64) -> f64 {
+    if rows > 0.0 {
+        (bytes as f64 / rows * 10.0).round() / 10.0
+    } else {
+        0.0
+    }
+}
+
+/// Numbers inside the parentheses of a type such as `numeric(12,2)`.
+fn type_arguments(declared: &str) -> Vec<i32> {
+    declared
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(args, _)| {
+            args.split(',')
+                .filter_map(|a| a.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn new_value_width(
+    ty: &TypeInfo,
+    declared: &str,
+    avg_length: Option<u32>,
+    basis: &mut Basis,
+) -> Result<Width, AppError> {
+    if ty.attr.len > 0 {
+        return Ok(Width::exact(ty.attr.len as u64));
+    }
+    let args = type_arguments(declared);
+    let typmod = match (ty.name.as_str(), &args[..]) {
+        ("character varying" | "character", [n, ..]) => n + 4,
+        ("character", []) if ty.typmod == -1 => 5, // char means char(1)
+        ("numeric", [p]) => (p << 16) + 4,
+        ("numeric", [p, s, ..]) => ((p << 16) | (s & 0x7ff)) + 4,
+        _ => ty.typmod,
+    };
+    if let Some(length) = avg_length {
+        if ty.name == "character varying" && typmod > 4 && i64::from(length) > i64::from(typmod - 4)
+        {
+            return Err(AppError::Validation(format!(
+                "--avg-length {length} is longer than {declared} allows"
+            )));
+        }
+        if ty.name != "character" {
+            return Ok(Width::exact(layout::varlena_size(u64::from(length))));
+        }
+    }
+    let width = stored_width(ty, typmod);
+    if width.confidence != Confidence::High {
+        basis.assume(
+            width.confidence,
+            format!(
+                "average value of {declared} takes {} bytes (range shown for {} to {}); set --avg-length for a precise estimate",
+                width.typical, width.low, width.high
+            ),
+        );
+    }
+    Ok(width)
+}
+
+/// Stored size of a value judged only by its type.
+fn stored_width(ty: &TypeInfo, typmod: i32) -> Width {
+    if ty.attr.len > 0 {
+        return Width::exact(ty.attr.len as u64);
+    }
+    let limit = (typmod > 4).then(|| (typmod - 4) as u64);
+    let guess = |low: u64, typical: u64, high: u64, confidence| Width {
+        low,
+        typical,
+        high,
+        confidence,
+    };
+    match (ty.name.as_str(), limit) {
+        ("character", Some(n)) => Width::exact(layout::varlena_size(n)),
+        ("character varying", Some(n)) => guess(
+            layout::varlena_size(1),
+            layout::varlena_size(n.div_ceil(2)),
+            layout::varlena_size(n),
+            Confidence::Low,
+        ),
+        ("numeric", Some(packed)) => {
+            // Four decimal digits per two bytes, on each side of the point.
+            let precision = (packed >> 16) & 0xffff;
+            let scale = packed & 0x7ff;
+            let digits = precision.saturating_sub(scale).div_ceil(4) + scale.div_ceil(4);
+            let full = 3 + 2 * digits;
+            guess(3, full, full, Confidence::Medium)
+        }
+        ("numeric", None) => guess(3, 9, 19, Confidence::Medium),
+        ("inet" | "cidr", _) => guess(7, 7, 19, Confidence::Medium),
+        _ => guess(
+            layout::varlena_size(10),
+            layout::varlena_size(100),
+            layout::varlena_size(1000),
+            Confidence::Low,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ty(name: &str, len: i16, align: u64) -> TypeInfo {
+        TypeInfo {
+            name: name.into(),
+            attr: Attr { len, align },
+            typmod: -1,
+            btree_dedup: Some(true),
+        }
+    }
+
+    #[test]
+    fn avg_length_makes_varchar_exact() {
+        let mut basis = Basis::new();
+        let varchar = ty("character varying", -1, 4);
+        let w = new_value_width(&varchar, "varchar(255)", Some(40), &mut basis).unwrap();
+        assert_eq!(w, Width::exact(41));
+        assert!(basis.assumptions.is_empty());
+        assert!(new_value_width(&varchar, "varchar(10)", Some(40), &mut basis).is_err());
+    }
+
+    #[test]
+    fn unknown_length_gives_a_range_and_low_confidence() {
+        let mut basis = Basis::new();
+        let varchar = ty("character varying", -1, 4);
+        let w = new_value_width(&varchar, "varchar(100)", None, &mut basis).unwrap();
+        assert_eq!((w.low, w.typical, w.high), (2, 51, 101));
+        assert_eq!(basis.confidence, Confidence::Low);
+        assert_eq!(basis.assumptions.len(), 1);
+    }
+
+    #[test]
+    fn numeric_width_follows_precision() {
+        let mut basis = Basis::new();
+        let w = new_value_width(&ty("numeric", -1, 4), "numeric(12,2)", None, &mut basis);
+        assert_eq!(w.unwrap().high, 11);
+    }
+
+    #[test]
+    fn char_without_length_is_one_character() {
+        let mut basis = Basis::new();
+        let w = new_value_width(&ty("character", -1, 4), "char", None, &mut basis);
+        assert_eq!(w.unwrap(), Width::exact(2));
     }
 }

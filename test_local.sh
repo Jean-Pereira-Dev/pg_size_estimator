@@ -39,7 +39,7 @@ cargo test --lib --all-features
 
 echo ""
 echo " Running security validation tests..."
-cargo test test_security_validation --all-features
+cargo test --lib --bins --all-features
 
 echo ""
 echo "  Running integration tests (require database)..."

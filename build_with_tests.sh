@@ -73,21 +73,11 @@ run_quality_checks() {
         print_status $GREEN " Code formatting is correct"
     fi
     
-    # Run Clippy with security-focused lints
-    print_status $BLUE " Running security-focused static analysis..."
-    if cargo clippy --all-targets --all-features -- \
-        -D unsafe_code \
-        -D clippy::unwrap_used \
-        -D clippy::expect_used \
-        -D clippy::panic \
-        -W clippy::indexing_slicing \
-        -W clippy::integer_arithmetic \
-        -W clippy::missing_errors_doc \
-        -W clippy::missing_panics_doc \
-        >/dev/null 2>&1; then
-        print_status $GREEN " Static analysis passed"
+    if cargo clippy --all-targets --all-features -- -D warnings; then
+        print_status $GREEN " Clippy passed"
     else
-        print_status $YELLOW "  Clippy found some warnings (non-blocking)"
+        print_status $RED " Clippy found problems"
+        exit 1
     fi
 }
 
@@ -141,16 +131,7 @@ build_project() {
             print_status $GREEN " Binary size: $size"
             print_status $GREEN " Location: target/release/$PROJECT_NAME"
             
-            # Sign the binary
-            print_status $BLUE " Signing binary..."
-            if ./sign_binary.sh "target/release/$PROJECT_NAME" > /dev/null 2>&1; then
-                print_status $GREEN " Binary signed successfully"
-                print_status $GREEN " Signature: target/release/$PROJECT_NAME.sig"
-                print_status $GREEN " Build Info: target/release/$PROJECT_NAME.buildinfo"
-                print_status $GREEN " Verification: target/release/$PROJECT_NAME.verify"
-            else
-                print_status $YELLOW "  Binary signing failed (non-critical)"
-            fi
+            ./sign_binary.sh "target/release/$PROJECT_NAME"
         fi
     else
         print_status $RED " Build failed!"
@@ -241,9 +222,6 @@ main() {
         echo "   ⏭  Tests skipped"
     fi
     echo "    Binary built"
-    echo "    Security checked"
-    echo ""
-    echo " Ready for deployment!"
     echo ""
     echo "Usage examples:"
     echo "  ./target/release/$PROJECT_NAME --help"

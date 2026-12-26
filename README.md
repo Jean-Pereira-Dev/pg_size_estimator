@@ -1,494 +1,256 @@
-# PostgreSQL Size Estimator
+# pg_size_estimator
 
-[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD--3--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause)
-[![Rust](https://img.shields.io/badge/rust-1.94+-blueviolet.svg)](https://www.rust-lang.org)
-[![Security](https://img.shields.io/badge/security-hardened-green.svg)](https://github.com/OWASP/CheatSheetSeries)
-[![Signed Binary](https://img.shields.io/badge/binary-signed-orange.svg)](https://github.com/Jean-Pereira-Dev/pg_size_estimator)
+[![CI](https://github.com/Jean-Pereira-Dev/pg_size_estimator/actions/workflows/security-audit.yml/badge.svg)](https://github.com/Jean-Pereira-Dev/pg_size_estimator/actions/workflows/security-audit.yml)
+[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
+[![PostgreSQL 14+](https://img.shields.io/badge/PostgreSQL-14%2B-336791.svg)](https://www.postgresql.org)
 
-A high-performance, memory-safe PostgreSQL disk usage estimation tool built in Rust with enterprise-grade security, physical validation, and comprehensive build pipeline. Provides accurate size calculations for tables, columns, indexes, and views while maintaining security best practices and maximum compatibility across Linux distributions.
+**Know how much disk a PostgreSQL change will take, before you run it.**
 
-**Author**: Jean Pereira <jean.pereira.gmx@gmail.com>
+How big will this index be? What does a new column cost on two million rows? Will
+this table still fit next year? `pg_size_estimator` answers from the command line,
+without changing anything in your database.
 
-##  Features
-
-### Core Functionality
-- ** Comprehensive Analysis**: Estimate sizes for tables, columns, indexes, and views
-- ** Partition Aware**: Handles PostgreSQL partitioned tables correctly
-- ** Physical Validation**: Compare estimations against actual PostgreSQL measurements
-- ** High Performance**: Optimized for speed with minimal resource usage
-- ** Flexible Connection**: DSN, Unix socket (with auto-detection), or TCP connections
-
-### Enterprise Security & Quality
-- ** 7-Tool Security Pipeline**: cargo-audit, cargo-deny, cargo-geiger, enhanced Clippy, testing, build integration, CI/CD
-- ** Binary Signing**: SHA256-based verification with tamper detection
-- ** Input Validation**: SQL injection prevention, parameterized queries
-- ** Memory Safe**: Built with Rust's memory safety guarantees and OOM prevention
-- ** Cross-Platform**: Compatible with Debian, RHEL, Rocky Linux, Ubuntu, and more
-
-### Build & Deployment
-- ** Automatic Versioning**: Build number tracking (e.g., 1.0.0.5)
-- ** Author Attribution**: Complete metadata with BSD-3-Clause licensing
-- ** Build Traceability**: Signed binaries with complete build information
-- ** Enterprise Pipeline**: Integrated security, testing, and verification workflow
-
-##  Prerequisites
-
-- **PostgreSQL**: Version 14 or higher
-- **Operating System**: Linux x86_64 (tested on Debian, RHEL, Rocky Linux, Ubuntu)
-- **glibc**: For the GNU/Linux binary, glibc 2.34+ is required. RHEL 8 ships 2.28, so use the musl static binary or build on RHEL 8.
-- **Permissions**: Database read access for size estimation queries
-- **Rust** (for building): Version 1.94 or higher
-- **OpenSSL**: For binary signing and verification
-
-##  Building from Source
-
-### Enterprise Build (Recommended)
-
-For production deployments with full security pipeline:
-
-```bash
-# Clone the repository
-git clone https://github.com/Jean-Pereira-Dev/pg_size_estimator.git
-cd pg_size_estimator
-
-# Run enterprise build with security pipeline
-./build_with_tests.sh
-
-# This includes:
-# - Dependency scanning (cargo-audit)
-# - Policy enforcement (cargo-deny) 
-# - Unsafe code analysis (cargo-geiger)
-# - Enhanced linting (custom Clippy config)
-# - Comprehensive testing (unit + integration + physical validation)
-# - Binary signing with SHA256 verification
-# - Automatic version incrementing
-
-# Binary will be available at: target/release/pg_size_estimator
-# Verification script: target/release/pg_size_estimator.verify
+```console
+$ pg_size_estimator -d shop index orders customer_id,created_at
+Object:      index on orders (customer_id, created_at)
+Size:        60.18 MB (63102976 bytes)
+Confidence:  high
+Notes:       B-tree with the default fillfactor, as written by CREATE INDEX.
 ```
 
-### Quick Build
+Building that index for real produced a file of exactly 63102976 bytes.
 
-For development or simple deployments:
+## Contents
 
-```bash
-# Standard build
-cargo build --release
+- [Install](#install)
+- [Quick start](#quick-start)
+- [Commands](#commands)
+- [Connecting](#connecting)
+- [How accurate is it?](#how-accurate-is-it)
+- [How it works](#how-it-works)
+- [Limits](#limits)
+- [Contributing](#contributing)
 
-# Check version with build number
-./target/release/pg_size_estimator version
-```
+## Install
 
-### Static Build (Maximum Compatibility)
+### Download a binary
 
-For deployment across different Linux distributions with varying glibc versions:
+Get the file for your system from the
+[releases page](https://github.com/Jean-Pereira-Dev/pg_size_estimator/releases):
 
-```bash
-# Install musl target (if not already installed)
-rustup target add x86_64-unknown-linux-musl
+| System | File |
+|---|---|
+| Linux x86_64, any distribution (including RHEL 8) | `pg_size_estimator-linux-x86_64-musl` |
+| Linux x86_64, glibc 2.30 or newer | `pg_size_estimator-linux-x86_64` |
+| Linux ARM64, glibc 2.30 or newer | `pg_size_estimator-linux-aarch64` |
+| macOS, Apple Silicon | `pg_size_estimator-macos-aarch64` |
+| macOS, Intel | `pg_size_estimator-macos-x86_64` |
 
-# Build static binary
-cargo build --release --target x86_64-unknown-linux-musl
-
-# Static binary: target/x86_64-unknown-linux-musl/release/pg_size_estimator
-# Recommended for older glibc systems like RHEL 8
-```
-
-### Optimized Build (Performance)
-
-For production deployments on known hardware:
-
-```bash
-# Build with native CPU optimizations
-RUSTFLAGS="-C target-cpu=native" cargo build --release
-```
-
-##  Installation
-
-### From Binary
+If you are not sure which Linux file to use, take the `musl` one. It has no
+dependencies.
 
 ```bash
-# Copy binary to system path
-sudo cp target/release/pg_size_estimator /usr/local/bin/
-sudo chmod +x /usr/local/bin/pg_size_estimator
+sha256sum -c pg_size_estimator-linux-x86_64-musl.sha256
+sudo install -m 755 pg_size_estimator-linux-x86_64-musl /usr/local/bin/pg_size_estimator
 ```
 
-If you are on RHEL 8, prefer the musl static binary (built with
-`--target x86_64-unknown-linux-musl`) to avoid glibc version issues.
+### Build from source
 
-##  Usage
-
-### Basic Commands
+You need [Rust](https://rustup.rs) 1.94 or newer and a C compiler.
 
 ```bash
-# Estimate current table size (database name is REQUIRED)
-pg_size_estimator -d mydb table my_table
-
-# Estimate adding a new column
-pg_size_estimator -d mydb column my_table varchar(255) --nullable
-
-# Estimate B-tree index size
-pg_size_estimator -d mydb index my_table "col1,col2,col3"
-
-# Estimate materialized view size
-pg_size_estimator -d mydb view my_view --materialized
-
-# Forecast future growth from recent activity window
-pg_size_estimator -d mydb growth my_table last_modified --lookback-days 7 --years 1
-
-# Inspect filesystem + PostgreSQL settings that affect observed sizes
-pg_size_estimator -d mydb environment my_table
-
-# JSON output mode (machine-readable)
-pg_size_estimator -d mydb growth my_table last_modified --lookback-days 7 --years 1 --output json
+cargo install --locked --git https://github.com/Jean-Pereira-Dev/pg_size_estimator
 ```
 
-Index column escaping notes:
-- Comma-separated index columns can be passed as `col1,col2,col3`
-- If your shell may split/special-handle characters, quote the list: `"col1,col2,col3"`
-- Schema-qualified table names are supported: `my_schema.my_table`
-
-### Connection Options
+## Quick start
 
 ```bash
-# Using DSN (Data Source Name)
-pg_size_estimator --dsn "postgresql://user:pass@host:5432/dbname" table my_table
+export PGHOST=db.example.com PGUSER=ann PGPASSWORD=secret PGDATABASE=shop
 
-# Using Unix socket (auto-detected by default)
-pg_size_estimator -d mydb --socket /var/run/postgresql table my_table
-
-# Using TCP connection
-pg_size_estimator -d mydb --host localhost --port 5432 --user postgres table my_table
-
-# With schema specification
-pg_size_estimator -d mydb --schema public table my_table
+pg_size_estimator table orders                                # size today
+pg_size_estimator index orders customer_id,created_at         # a new index
+pg_size_estimator column orders "varchar(100)" --avg-length 30  # a new column
+pg_size_estimator growth orders created_at --years 2          # the future
 ```
 
-### Physical Validation
+The user needs `CONNECT` on the database and `SELECT` on the table. Without
+`SELECT` you still get an estimate, marked as low confidence.
 
-Validate estimation accuracy against actual PostgreSQL measurements:
+## Commands
+
+Add `--output json` to any command for scripts, and `--help` for all options.
+
+### `table`: how big is it now?
 
 ```bash
-# Run comprehensive validation suite
-pg_size_estimator -d mydb validate
-
-# Run specific validation types
-pg_size_estimator -d mydb validate --table-sizes
-pg_size_estimator -d mydb validate --column-types
-pg_size_estimator -d mydb validate --indexes
-
-# Run all validations explicitly
-pg_size_estimator -d mydb validate --comprehensive
+pg_size_estimator -d shop table orders
 ```
 
-The validation system:
-- Creates temporary test tables to compare estimations with actual PostgreSQL size measurements
-- Tests accuracy across different data types and table sizes
-- Provides detailed accuracy reports with pass/fail status
-- Automatically cleans up test objects after validation
+Shows the size PostgreSQL reports, including indexes, TOAST and all partitions.
 
-Real end-to-end estimate-vs-actual tests are in:
-- `tests/physical_validation_integration.rs` (default integration run)
-- `tests/large_physical_validation_integration.rs` (ignored by default, large and expensive)
-
-Run the large `~1GB` validation explicitly:
+### `index`: how big will a new index be?
 
 ```bash
-cargo test --test large_physical_validation_integration -- --ignored --nocapture
+pg_size_estimator -d shop index orders customer_id
+pg_size_estimator -d shop index orders 'customer_id,"Created At"'
 ```
 
-### Growth Forecasting
+Estimates a B-tree index, including the space PostgreSQL saves by merging repeated
+keys. On a partitioned table you get the total for all partitions.
 
-Estimate current size plus projection using recent row activity:
+### `column`: what does a new column cost?
+
+```console
+$ pg_size_estimator -d shop column orders "varchar(100)" --avg-length 30 --assume-filled
+Object:      table orders add column varchar(100)
+Size:        61.80 MB (64806912 bytes)
+Confidence:  high
+...
+  backfill_peak_increase_bytes  227.56 MB
+  eventual_increase_bytes       61.80 MB
+```
+
+- **`eventual_increase_bytes`** is the growth once every row has a value.
+- **`backfill_peak_increase_bytes`** is the extra space needed while you fill the
+  column with one big `UPDATE`. PostgreSQL keeps the old version of each row until
+  vacuum, so this is often what fills the disk. Updating in batches, with a vacuum
+  in between, keeps it lower.
+- **`immediate_increase_bytes`** is 0 unless you pass `--assume-filled`, because
+  adding an empty column changes only the catalog.
+
+For text-like types, pass `--avg-length` with the average length in bytes. Without
+it you get a range and low confidence, because nobody can know how long your values
+will be.
+
+### `growth`: how big will it get?
 
 ```bash
-# Example: project 1 year using rows changed in the last 7 days
-pg_size_estimator -d mydb growth orders last_modified --lookback-days 7 --years 1
+pg_size_estimator -d shop growth orders created_at --lookback-days 30 --years 1
 ```
 
-Output includes:
-- current table size (`current_size_bytes`)
-- rows/bytes observed in lookback window (`window_rows`, `window_bytes`)
-- average daily growth (`daily_rows_avg`, `daily_bytes_avg`)
-- projected growth and projected total (`projected_growth_bytes`, `projected_total_bytes`)
+Counts the rows added in the lookback window and projects that rate forward. Use a
+column that records when a row was **inserted**. A "last modified" column makes
+growth look larger than it is.
 
-### Environment Factors
+This command reads the rows in the window, so it can be slow on a large table
+without an index on that column.
 
-Inspect factors that can affect observed disk usage and estimate variance:
+### `view`: does this view use disk space?
 
 ```bash
-# Global environment factors
-pg_size_estimator -d mydb environment
-
-# Table-specific environment factors
-pg_size_estimator -d mydb environment my_schema.my_table
+pg_size_estimator -d shop view monthly_sales
 ```
 
-Reports include:
-- filesystem type for PostgreSQL data location (when accessible)
-- PostgreSQL storage settings (`block_size`, `wal_segment_size`, compression/access-method defaults)
-- table reloptions/toast reloptions and relation filepath (table-specific mode)
+Regular views take no space. Materialized views show their real size.
 
-Quick link: see [How Calculation Works](#how-calculation-works) below.
-
-## How Calculation Works
-
-### High-Level
-
-- **Table**: asks PostgreSQL for the real on-disk relation size, including partitions when applicable.
-- **Column**: estimates how many bytes one new value adds per row, then scales by estimated row count.
-- **Index**: estimates B-tree storage from key width and row count using page-level approximation.
-- **View**: regular views are metadata-only; materialized views occupy physical storage like tables.
-- **Growth**: measures recent growth velocity (rows/bytes per day) and projects it forward.
-
-### Low-Level
-
-#### 1) Current Table Size
-
-- Uses PostgreSQL size functions (partition-aware behavior is handled by PostgreSQL catalog/relsize logic).
-- Operationally, the estimator reads relation size from database metadata APIs instead of sampling data.
-
-#### 2) Add Column Estimate
-
-- Let `N = estimated_row_count`.
-- Let `W = estimated_bytes_per_value(column_type, avg_length_hint, nullability_overhead)`.
-- Per-row increase is approximately `W`.
-- Eventual growth:
-	- `eventual_increase_bytes ≈ N × W`
-- Immediate growth depends on assumption:
-	- **Nulls assumption**: immediate near zero on metadata-only path, eventual as rows get filled.
-	- **Filled assumption**: immediate approximates eventual.
-- Output reports both `immediate_increase_bytes` and `eventual_increase_bytes`.
-
-#### 3) Index Estimate (B-tree)
-
-- Let `N = row_count`, `K = estimated_key_width_bytes`.
-- Estimate entry width from indexed columns and tuple overhead.
-- Estimate usable page capacity from PostgreSQL page size (8KB logical model) minus structural overhead.
-- Approximate leaf/internal page count from fanout and entries-per-page.
-- Final estimate is sum of estimated B-tree pages × page size.
-- For partitioned tables, estimate per partition and aggregate.
-
-#### 4) View and Materialized View
-
-- **Regular view**: estimated size is `0` for data footprint (stores query definition only).
-- **Materialized view**: uses actual relation-size function for the materialized object if present.
-
-#### 5) Growth Forecast
-
-- Over lookback window `D` days, compute:
-	- `window_rows`
-	- `window_bytes`
-- Derive rates:
-	- `daily_rows_avg = window_rows / D`
-	- `daily_bytes_avg = window_bytes / D`
-- For projection horizon `Y` years (`days = Y × 365`):
-	- `projected_growth_bytes ≈ daily_bytes_avg × days`
-	- `projected_total_bytes = current_size_bytes + projected_growth_bytes`
-
-### Accuracy Notes
-
-- Estimates are model-based for future/DDL scenarios and exact-measurement-based for current physical objects.
-- Real size can vary due to fillfactor, TOAST/compression behavior, dead tuples, vacuum state, and filesystem allocation.
-- For high-confidence planning, use the included physical validation tests (including the large `~1GB` scenario) to compare estimate vs measured delta on your own workload.
-
-### Environment Variables
+### `environment`: which settings affect sizes?
 
 ```bash
-export PGDATABASE=mydb
-export PGHOST=localhost
-export PGPORT=5432
-export PGUSER=postgres
-export PGPASSWORD=secret
+pg_size_estimator -d shop environment orders
 ```
 
-##  Security Features
+Shows block size, compression, storage options and, when run on the database
+server, the filesystem type.
 
-### SQL Injection Prevention
-- All queries use parameterized statements with `$1::regclass`
-- Input validation and sanitization for all user inputs
-- Schema-qualified table names handled securely
-
-### Memory Safety
-- Built with Rust's memory safety guarantees
-- Bounded memory allocations to prevent OOM attacks
-- Safe string handling and buffer management
-
-### Vulnerability Scanning
-- Automated security auditing with `cargo-audit`
-- Continuous monitoring of dependency vulnerabilities
-- Daily security scans in CI/CD pipeline
-- Security advisory database auto-updates
-
-### Enterprise Security Pipeline
-
-The project includes a comprehensive 7-tool security pipeline:
+### `validate`: can I trust this on my server?
 
 ```bash
-# Run full enterprise security pipeline
-./build_with_tests.sh
-
-# This automatically runs:
-# 1. cargo-audit - Dependency vulnerability scanning
-# 2. cargo-deny - License compliance & policy enforcement
-# 3. cargo-geiger - Unsafe code analysis ("radiation detection")
-# 4. Enhanced Clippy - Security-focused linting
-# 5. Comprehensive testing - Unit, integration, physical validation
-# 6. Build integration - Security checks in build process
-# 7. Binary signing - SHA256 verification with tamper detection
+pg_size_estimator -d shop validate
 ```
 
-### Version Management
+Creates temporary tables, compares 16 estimates with the real sizes, and rolls
+everything back. It needs the `TEMPORARY` privilege and exits with an error when any
+estimate is more than 10% off.
+
+## Connecting
+
+Settings are taken from the command line first, then the environment.
+
+| Option | Environment | Default |
+|---|---|---|
+| `-d`, `--database` | `PGDATABASE` | required, unless in `--dsn` |
+| `--host` | `PGHOST` | local socket, then `localhost` |
+| `--port` | `PGPORT` | `5432` |
+| `-u`, `--user` | `PGUSER` | `postgres` |
+| `-p`, `--password` | `PGPASSWORD` | none |
+| `--socket` | `PGHOST` | detected |
+| `--sslmode` | `PGSSLMODE` | `prefer` |
+| `--sslrootcert` | `PGSSLROOTCERT` | system certificates |
+| `--dsn` | `DB_DSN` | none |
 
 ```bash
-# Check version with build number
-./target/release/pg_size_estimator version
-
-# Example output:
-# pg_size_estimator 1.0.0.5
-# Base Version: 1.0.0
-# Build Number: 5
-# Authors: Jean Pereira <jean.pereira.gmx@gmail.com>
-# License: BSD-3-Clause
-
-# Reset build counter (development only)
-./reset_build_number.sh
+pg_size_estimator --dsn "postgresql://ann@db.example.com:5432/shop?sslmode=verify-full" table orders
 ```
 
-### Binary Verification
+Prefer `PGPASSWORD` to `--password`: other users on the same machine can see
+command-line options.
 
-```bash
-# Verify binary integrity after enterprise build
-./target/release/pg_size_estimator.verify
+**TLS.** `prefer` encrypts when the server supports it, and `require` insists on
+it. Neither checks who the server is, unless you give `require` a root
+certificate. Over an untrusted network, use `verify-full`.
 
-# Check detailed build information
-cat target/release/pg_size_estimator.buildinfo
+**Names** work as in SQL. Quote names with capitals or dots:
+`table '"My.Table"'`. Schemas work too: `table sales.orders`.
 
-# Manual SHA256 verification
-sha256sum target/release/pg_size_estimator
-cat target/release/pg_size_estimator.sig
-```
+## How accurate is it?
 
-### Security Configuration Files
+Measured on PostgreSQL 18 with a table of 2,000,000 orders:
 
-- `deny.toml`: Dependency policies and license compliance rules
-- `clippy.toml`: Enhanced security-focused linting configuration  
-- `sign_binary.sh`: Binary signing and verification system
-- `build_with_tests.sh`: Integrated enterprise build pipeline
+| Change | Estimate | Real size | Error |
+|---|---:|---:|---:|
+| Index on `customer_id, created_at` | 63,102,976 | 63,102,976 | 0.0% |
+| Index on `created_at` | 44,949,504 | 44,949,504 | 0.0% |
+| Index on `total` (numeric) | 45,006,848 | 45,006,848 | 0.0% |
+| Index on `status` (4 different values) | 13,975,552 | 13,934,592 | +0.3% |
+| Index on `customer_id` (50,000 different values) | 14,745,600 | 14,204,928 | +3.8% |
+| Column `varchar(100)`, 30 bytes on average | 64,806,912 | 64,184,320 | +1.0% |
 
-##  Development
+The test suite runs on PostgreSQL 14, 16 and 18 and fails if an estimate is more
+than 10% off. Every estimate also comes with a **confidence** level and a list of
+the **assumptions** behind it:
 
-###  CRITICAL: Validation Before Every Commit
+| Confidence | Meaning |
+|---|---|
+| `measured` | Read from PostgreSQL, not an estimate |
+| `high` | Based on your data and current statistics |
+| `medium` | One reasonable assumption, listed in the output |
+| `low` | Something important is unknown; the output says what to do |
 
-**ALWAYS run validation before committing** to prevent CI failures:
+If the table was never analyzed, run `ANALYZE` first, or add `--exact-count`.
 
-```bash
-# Run comprehensive validation (REQUIRED before commits)
-./validate_before_commit.sh
+## How it works
 
-# This checks:
-#  Code formatting (cargo fmt)
-#  Clippy lints (with warnings as errors)  
-#  Unit tests
-#  Security tests
-#  Release build
-#  Security audit
-#  Code quality warnings (TODO, debug prints, unwrap usage)
-```
+1. **Read the facts.** Type sizes, alignment, row counts and partitions come from
+   the PostgreSQL catalog. The number of different values comes from `pg_stats`.
+2. **Sample the data.** The tool reads how many bytes values take in about 100
+   random pages. It reads sizes, never the values themselves.
+3. **Lay out the pages.** The same rules PostgreSQL uses (headers, alignment, NULL
+   bitmaps, fillfactor, deduplication) give the number of rows per page, and so the
+   size.
 
-### Version Management
+Every command except `validate` runs in a read-only session, so the server itself
+rejects any write.
 
-```bash
-# Check current version and build number
-./update_version.sh show
+## Limits
 
-# Increment build number for development
-./update_version.sh increment
+- Only B-tree indexes on plain columns. No GIN, GiST, BRIN, partial or expression
+  indexes.
+- Estimates describe a freshly built object. Tables and indexes grow beyond that
+  with updates and deletes (bloat).
+- Compression of large values (TOAST) is not modelled, so long text and JSON may
+  take less space than estimated.
+- For index columns that depend on each other, such as city and country, the
+  estimate can be too high.
+- PostgreSQL 16 and newer may add up to 512 kB of empty pages to a table after a
+  bulk load.
+- Only the default 8 kB block size is supported.
 
-# Set new version
-./update_version.sh set 1.0.3
+## Contributing
 
-# Prepare complete release (updates version + increments build)
-./update_version.sh release v1.0.3
-```
+Issues and pull requests are welcome. See [DEVELOPER.md](DEVELOPER.md) for the code,
+[TESTING.md](TESTING.md) for running the tests, and [SECURITY.md](SECURITY.md) for
+reporting a vulnerability. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
-### Build System
+## License
 
-```bash
-# Standard build with integrated testing and security checks
-./build_with_tests.sh
-
-# Build without tests (not recommended for production)
-./build_with_tests.sh --no-test
-
-# Update security advisory database
-./update_security_db.sh
-```
-
-### Individual Quality Checks
-
-```bash
-# Format code
-cargo fmt --all
-
-# Check formatting without changing files
-cargo fmt --all -- --check
-
-# Run Clippy linter (strict mode)
-cargo clippy --all-targets --all-features -- -D warnings
-
-# Run all tests
-cargo test --all-features
-
-# Run security tests specifically  
-cargo test test_security_validation --all-features
-
-# Security audit
-cargo audit
-
-# Generate documentation
-cargo doc --open
-```
-
-### Development Workflow
-
-```bash
-# 1. Make your changes
-# 2. ALWAYS validate before committing
-./validate_before_commit.sh
-
-# 3. If validation passes, commit
-git add .
-git commit -m "your message"
-git push origin main
-
-# 4. For releases, use version management
-./update_version.sh release v1.0.2
-git push origin main
-git push origin v1.0.2
-```
-
-##  License
-
-This project is licensed under the BSD-3-Clause License.
-
-**Author**: Jean Pereira <jean.pereira.gmx@gmail.com>
-
-##  Build Information
-
-Current version includes:
-- **Version**: Automatic incrementing with build numbers (e.g., 1.0.0.5)
-- **Author**: Jean Pereira <jean.pereira.gmx@gmail.com>
-- **License**: BSD-3-Clause
-- **Security**: 7-tool security pipeline with binary signing
-- **Features**: Partition-aware estimation, physical validation, enterprise build pipeline
-- **Testing**: Unit, integration, and physical validation test suites
-
-##  Public Repository Checklist
-
-Before publishing:
-- Ensure no `.env*` files with secrets are tracked
-- Verify no private URLs, tokens, or internal hostnames remain in scripts/docs
-- Run `./validate_before_commit.sh` and `cargo test --all-features`
-- Run `cargo audit` and `cargo deny check`
-- Build and sign: `cargo build --release && ./sign_binary.sh target/release/pg_size_estimator`
+[BSD-3-Clause](LICENSE). Written by Jean Pereira.

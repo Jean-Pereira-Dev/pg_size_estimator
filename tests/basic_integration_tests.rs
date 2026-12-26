@@ -2,21 +2,11 @@
 //!
 //! These tests validate core functionality using existing tables and error conditions.
 //!
-//! NOTE: Most tests require a PostgreSQL database connection.
-//! The following tests can run without a database:
-//! - test_security_validation
-//!
-//! Tests requiring database connection:
-//! - test_database_connection
-//! - test_table_estimation_existing  
-//! - test_comprehensive_error_handling
-//! - test_column_estimation_basic
-//! - test_large_dataset_performance
+//! They need a PostgreSQL database; see TESTING.md.
 
 use pg_size_estimator::controllers::estimation_controller::EstimationController;
 use pg_size_estimator::models::estimation::NewColumnAssumption;
 use pg_size_estimator::services::database_service::DatabaseService;
-use pg_size_estimator::services::estimation_service::EstimationService;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod common;
@@ -106,7 +96,7 @@ async fn cleanup_schema(
 async fn test_database_connection() -> Result<(), Box<dyn std::error::Error>> {
     let db = connect_required().await?;
 
-    db.test_connection().await?;
+    db.client().query_one("select 1", &[]).await?;
     println!(" Database connection successful");
     Ok(())
 }
@@ -117,8 +107,7 @@ async fn test_table_estimation_existing() -> Result<(), Box<dyn std::error::Erro
     let schema = unique_schema("it_basic_table");
     setup_basic_schema(&db, &schema).await?;
 
-    let estimation_service = EstimationService {};
-    let mut controller = EstimationController::new(db, estimation_service);
+    let controller = EstimationController::new(db);
     let table_name = format!("{}.test_validation", schema);
 
     let result = controller.estimate_table_size(&table_name).await;
@@ -143,8 +132,7 @@ async fn test_comprehensive_error_handling() -> Result<(), Box<dyn std::error::E
     let schema = unique_schema("it_basic_errors");
     setup_basic_schema(&db, &schema).await?;
 
-    let estimation_service = EstimationService {};
-    let mut controller = EstimationController::new(db, estimation_service);
+    let controller = EstimationController::new(db);
 
     // Test 1: Non-existent table (the exact case from user testing)
     let result = controller
@@ -174,11 +162,10 @@ async fn test_comprehensive_error_handling() -> Result<(), Box<dyn std::error::E
             None,
         )
         .await;
-    if let Err(error) = invalid_col_result {
-        println!(" Invalid column type correctly rejected: {:?}", error);
-    } else {
-        println!("  Invalid column type was accepted (this may vary by PostgreSQL version)");
-    }
+    assert!(
+        invalid_col_result.is_err(),
+        "Unknown types must be rejected"
+    );
 
     // Test 4: Empty table name
     let empty_table_result = controller.estimate_table_size("").await;
@@ -214,8 +201,7 @@ async fn test_column_estimation_basic() -> Result<(), Box<dyn std::error::Error>
     let schema = unique_schema("it_basic_column");
     setup_basic_schema(&db, &schema).await?;
 
-    let estimation_service = EstimationService {};
-    let mut controller = EstimationController::new(db, estimation_service);
+    let controller = EstimationController::new(db);
     let table_name = format!("{}.test_validation", schema);
 
     let int_result = controller
@@ -252,46 +238,12 @@ async fn test_column_estimation_basic() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[tokio::test]
-async fn test_security_validation() -> Result<(), Box<dyn std::error::Error>> {
-    use pg_size_estimator::utils::security::SecurityValidator;
-
-    let validator = SecurityValidator::new();
-
-    // Test valid identifiers
-    assert!(validator.validate_identifier("users").is_ok());
-    assert!(validator.validate_identifier("public.users").is_ok());
-    assert!(validator.validate_identifier("my_table_123").is_ok());
-
-    // Test invalid identifiers - these should fail
-    assert!(validator.validate_identifier("").is_err());
-    assert!(validator.validate_identifier("select").is_err()); // Reserved word
-    assert!(validator
-        .validate_identifier("users'; DROP TABLE users; --")
-        .is_err());
-    assert!(validator.validate_identifier("table with spaces").is_err());
-
-    // Test hostname validation
-    assert!(validator.validate_hostname("localhost").is_ok());
-    assert!(validator.validate_hostname("192.168.1.1").is_ok());
-    assert!(validator.validate_hostname("example.com").is_ok());
-
-    // Test port validation
-    assert!(validator.validate_port(5432).is_ok());
-    assert!(validator.validate_port(0).is_err());
-    assert!(validator.validate_port(65535).is_ok()); // Max valid port
-
-    println!(" Security validation tests passed");
-    Ok(())
-}
-
-#[tokio::test]
 async fn test_large_dataset_performance() -> Result<(), Box<dyn std::error::Error>> {
     let db = connect_required().await?;
     let schema = unique_schema("it_basic_perf");
     setup_basic_schema(&db, &schema).await?;
 
-    let estimation_service = EstimationService {};
-    let mut controller = EstimationController::new(db, estimation_service);
+    let controller = EstimationController::new(db);
 
     let large_tables = vec![format!("{}.users", schema), format!("{}.events", schema)];
 

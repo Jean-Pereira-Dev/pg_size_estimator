@@ -1,6 +1,5 @@
 use pg_size_estimator::controllers::estimation_controller::EstimationController;
 use pg_size_estimator::models::estimation::NewColumnAssumption;
-use pg_size_estimator::services::estimation_service::EstimationService;
 
 mod common;
 
@@ -38,7 +37,7 @@ async fn test_all_features_with_prediction_and_environment(
 
     let mut schema_guard = common::schema_cleanup_guard("feature_cov");
 
-    let mut controller = EstimationController::new(db, EstimationService);
+    let controller = EstimationController::new(db);
 
     let table_est = controller.estimate_table_size("feature_cov.items").await?;
     assert!(table_est.estimated_size_bytes > 0);

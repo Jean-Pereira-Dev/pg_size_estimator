@@ -35,6 +35,9 @@ fn test_root_help_has_all_global_options_and_subcommands() {
         "--schema",
         "--verbose",
         "--output",
+        "--sslmode",
+        "--sslrootcert",
+        "--exact-count",
     ] {
         assert!(help.contains(opt), "missing global option in help: {opt}");
     }

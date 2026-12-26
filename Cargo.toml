@@ -1,34 +1,32 @@
 [package]
 name = "pg_size_estimator"
-version = "1.0.3"
+version = "1.1.0"
 edition = "2021"
 license = "BSD-3-Clause"
-authors = ["Jean Pereira <jean.pereira.gmx@gmail.com>"]
-description = "Enterprise PostgreSQL size estimator with partition awareness and security hardening"
+authors = ["Jean Pereira <jean@jeanpereira.com>"]
+description = "Predict PostgreSQL disk usage before you add a column, build an index or let a table grow"
+rust-version = "1.94"
 repository = "https://github.com/Jean-Pereira-Dev/pg_size_estimator"
 homepage = "https://github.com/Jean-Pereira-Dev/pg_size_estimator"
-documentation = "pg_size_estimator --help"
 readme = "README.md"
-keywords = ["postgresql", "database", "sizing", "estimation", "security"]
-categories = ["database", "command-line-utilities", "development-tools"]
+keywords = ["postgresql", "database", "disk", "capacity", "estimation"]
+categories = ["database", "command-line-utilities"]
 include = [
     "src/**/*",
+    "build.rs",
+    "build_number.txt",
     "Cargo.toml",
     "README.md",
     "LICENSE",
     "SECURITY.md"
 ]
 
-[package.metadata]
-# Additional metadata for signing and attribution
-msrv = "1.89.0"  # Minimum Supported Rust Version
-maintainer = "Jean Pereira <jean.pereira.gmx@gmail.com>"
-build-date = "2025-10-08"
-security-audited = true
-
 [dependencies]
-tokio = { version = "1.39", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.39", features = ["rt", "macros"] }
 tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
 clap = { version = "4.5", features = ["derive"] }
 log = "0.4"
 env_logger = "0.11"
