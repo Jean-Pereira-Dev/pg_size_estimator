@@ -7,7 +7,6 @@ authors = ["Jean Pereira <jean@jeanpereira.com>"]
 description = "Predict PostgreSQL disk usage before you add a column, build an index or let a table grow"
 rust-version = "1.94"
 repository = "https://github.com/Jean-Pereira-Dev/pg_size_estimator"
-homepage = "https://github.com/Jean-Pereira-Dev/pg_size_estimator"
 readme = "README.md"
 keywords = ["postgresql", "database", "disk", "capacity", "estimation"]
 categories = ["database", "command-line-utilities"]

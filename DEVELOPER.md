@@ -2,7 +2,7 @@
 
 ## Set up
 
-You need Rust 1.94 or newer, a C compiler, and PostgreSQL 14 or newer for the
+You need Rust 1.94 or newer, a C compiler, and PostgreSQL 15 or newer for the
 integration tests (see [TESTING.md](TESTING.md)).
 
 ```bash

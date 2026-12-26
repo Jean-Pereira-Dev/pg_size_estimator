@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Jean-Pereira-Dev/pg_size_estimator/actions/workflows/security-audit.yml/badge.svg)](https://github.com/Jean-Pereira-Dev/pg_size_estimator/actions/workflows/security-audit.yml)
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
-[![PostgreSQL 14+](https://img.shields.io/badge/PostgreSQL-14%2B-336791.svg)](https://www.postgresql.org)
+[![PostgreSQL 15 to 19](https://img.shields.io/badge/PostgreSQL-15%20to%2019-336791.svg)](https://www.postgresql.org)
 
 **Know how much disk a PostgreSQL change will take, before you run it.**
 
@@ -205,8 +205,9 @@ Measured on PostgreSQL 18 with a table of 2,000,000 orders:
 | Index on `customer_id` (50,000 different values) | 14,745,600 | 14,204,928 | +3.8% |
 | Column `varchar(100)`, 30 bytes on average | 64,806,912 | 64,184,320 | +1.0% |
 
-The test suite runs on PostgreSQL 14, 16 and 18 and fails if an estimate is more
-than 10% off. Every estimate also comes with a **confidence** level and a list of
+The test suite runs on every supported PostgreSQL version (15 to 19) and fails if an
+estimate is more than 10% off. PostgreSQL 14 is still accepted, but it is out of
+support and no longer tested. Every estimate also comes with a **confidence** level and a list of
 the **assumptions** behind it:
 
 | Confidence | Meaning |
