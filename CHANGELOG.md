@@ -23,6 +23,8 @@
 - `--dsn` required `-d`, and ignored `--schema`.
 - A table called `version` could not be used.
 - `validate --output json` printed text before the JSON.
+- Control characters in names and messages from the server reached the terminal.
+- Releases had no `.sha256` files.
 
 ### Library
 - `EstimationController::new` takes only the database service.

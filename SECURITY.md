@@ -14,6 +14,8 @@ issue. Include the version (`pg_size_estimator version`) and the steps to reprod
   the server, and column names are quoted.
 - **Your data stays put.** The tool reads the sizes of values and row counts, not
   the values.
+- **Safe output.** Control characters in names and messages from the server are
+  escaped, so they cannot send commands to your terminal.
 - **Memory safety.** The project's own code contains no `unsafe` Rust.
 
 Use a database user with only the privileges it needs: `CONNECT`, `SELECT` on the
@@ -38,8 +40,9 @@ gh attestation verify <file> --repo Jean-Pereira-Dev/pg_size_estimator
 The `.sha256` files only detect a damaged download. They do not prove who built the
 file. Releases before 1.1.0 are not signed.
 
-CI checks dependencies with `cargo audit` (known vulnerabilities) and `cargo deny`
-(licenses and sources) on every push.
+Release files are built from scratch, without caches. CI checks dependencies with
+`cargo audit` (known vulnerabilities) and `cargo deny` (licenses and sources) on every
+push and every week.
 
 ## OWASP guidance
 

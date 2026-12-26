@@ -44,8 +44,8 @@ Get the file for your system from the
 | System | File |
 |---|---|
 | Linux x86_64, any distribution (including RHEL 8) | `pg_size_estimator-linux-x86_64-musl` |
-| Linux x86_64, glibc 2.30 or newer | `pg_size_estimator-linux-x86_64` |
-| Linux ARM64, glibc 2.30 or newer | `pg_size_estimator-linux-aarch64` |
+| Linux x86_64, glibc 2.34 or newer | `pg_size_estimator-linux-x86_64` |
+| Linux ARM64, glibc 2.34 or newer | `pg_size_estimator-linux-aarch64` |
 | macOS, Apple Silicon | `pg_size_estimator-macos-aarch64` |
 | macOS, Intel | `pg_size_estimator-macos-x86_64` |
 

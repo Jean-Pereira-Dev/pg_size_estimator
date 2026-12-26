@@ -12,6 +12,7 @@ use pg_size_estimator::models::estimation::NewColumnAssumption;
 use pg_size_estimator::services::database_service::DatabaseService;
 use pg_size_estimator::services::physical_validator::{PhysicalValidator, ValidationScope};
 use pg_size_estimator::utils::error::AppError;
+use pg_size_estimator::utils::format::printable;
 use pg_size_estimator::views::cli as view;
 use std::process::ExitCode;
 
@@ -24,7 +25,7 @@ async fn main() -> ExitCode {
     match run(cli).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", printable(&e.to_string()));
             ExitCode::FAILURE
         }
     }
@@ -108,7 +109,7 @@ async fn run(cli: Cli) -> Result<ExitCode, AppError> {
 
     match cli.output {
         Output::Json => print_json(&out)?,
-        Output::Human => print!("{}", view::estimation(&out)),
+        Output::Human => print!("{}", printable(&view::estimation(&out))),
     }
     Ok(ExitCode::SUCCESS)
 }
