@@ -13,6 +13,7 @@
 
 ### Added
 - TLS: `--sslmode` and `--sslrootcert`.
+- Release files are signed by GitHub; check them with `gh attestation verify`.
 - `--exact-count`, and the peak size while backfilling a new column.
 - Partitions at every level.
 

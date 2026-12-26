@@ -53,4 +53,4 @@ This runs formatting, Clippy, tests, a release build and, when installed,
 2. Run `./update_version.sh release v1.2.3` and commit.
 3. Tag and push: `git tag v1.2.3 && git push origin v1.2.3`.
 
-GitHub Actions then builds the binaries and publishes them with checksums.
+GitHub Actions then builds the binaries, signs them and publishes them with checksums.

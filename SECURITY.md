@@ -27,8 +27,30 @@ tables you want to estimate, and `TEMPORARY` for `validate`.
 
 ## Releases
 
-Each release file has a SHA256 checksum. It detects a damaged download. It is not a
-digital signature and does not prove who built the file.
+From version 1.1.0, the release workflow signs every binary and `.buildinfo` file
+through GitHub. The signature proves that the file came from this repository's workflow, and from
+which commit. Check it with the [GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify <file> --repo Jean-Pereira-Dev/pg_size_estimator
+```
+
+The `.sha256` files only detect a damaged download. They do not prove who built the
+file. Releases before 1.1.0 are not signed.
 
 CI checks dependencies with `cargo audit` (known vulnerabilities) and `cargo deny`
 (licenses and sources) on every push.
+
+## OWASP guidance
+
+This project uses the [OWASP Cheat Sheet Series](https://github.com/OWASP/CheatSheetSeries)
+as guidance. OWASP has not reviewed or certified it.
+
+| Topic | What this project does |
+|---|---|
+| [SQL Injection Prevention](https://cheatsheetseries.owasp.org/cheatsheets/SQL_Injection_Prevention_Cheat_Sheet.html) | Values are passed as parameters; identifiers are quoted or resolved by the server. |
+| [Database Security](https://cheatsheetseries.owasp.org/cheatsheets/Database_Security_Cheat_Sheet.html) | Sessions are read-only, except for `validate`, which rolls back; only the privileges listed above are needed. |
+| [Transport Layer Security](https://cheatsheetseries.owasp.org/cheatsheets/Transport_Layer_Security_Cheat_Sheet.html) | `verify-full` checks the certificate and host name; it must be chosen, because the default is `prefer`. |
+| [Secrets Management](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html) | Credentials can come from the environment and are left out of debug output. |
+| [Software Supply Chain Security](https://cheatsheetseries.owasp.org/cheatsheets/Software_Supply_Chain_Security_Cheat_Sheet.html) | Dependency versions are locked and checked for known vulnerabilities and licenses on every push; release files are signed. |
+| [CI/CD Security](https://cheatsheetseries.owasp.org/cheatsheets/CI_CD_Security_Cheat_Sheet.html) | Actions are pinned to exact commits; workflows get read-only access unless a job needs more. |

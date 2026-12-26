@@ -3,6 +3,9 @@
 [![CI](https://github.com/Jean-Pereira-Dev/pg_size_estimator/actions/workflows/security-audit.yml/badge.svg)](https://github.com/Jean-Pereira-Dev/pg_size_estimator/actions/workflows/security-audit.yml)
 [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
 [![PostgreSQL 15 to 19](https://img.shields.io/badge/PostgreSQL-15%20to%2019-336791.svg)](https://www.postgresql.org)
+[![Rust 1.94+](https://img.shields.io/badge/Rust-1.94%2B-blueviolet.svg)](https://www.rust-lang.org)
+[![Security: OWASP guidance](https://img.shields.io/badge/security-OWASP%20guidance-green.svg)](SECURITY.md#owasp-guidance)
+[![Binaries signed from 1.1.0](https://img.shields.io/badge/binaries-signed%20from%201.1.0-orange.svg)](SECURITY.md#releases)
 
 **Know how much disk a PostgreSQL change will take, before you run it.**
 
@@ -52,6 +55,14 @@ dependencies.
 ```bash
 sha256sum -c pg_size_estimator-linux-x86_64-musl.sha256
 sudo install -m 755 pg_size_estimator-linux-x86_64-musl /usr/local/bin/pg_size_estimator
+```
+
+From version 1.1.0 the files are also signed. With the
+[GitHub CLI](https://cli.github.com) you can check that yours was built from this
+repository:
+
+```bash
+gh attestation verify pg_size_estimator-linux-x86_64-musl --repo Jean-Pereira-Dev/pg_size_estimator
 ```
 
 ### Build from source
