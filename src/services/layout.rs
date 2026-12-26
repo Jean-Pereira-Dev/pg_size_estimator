@@ -10,7 +10,7 @@ const LINE_POINTER: u64 = 4;
 const HEAP_TUPLE_HEADER: u64 = 23;
 const MAX_HEAP_TUPLES_PER_PAGE: u64 = 291;
 /// Rows wider than this are compressed or moved out of line (TOAST).
-pub const TOAST_THRESHOLD: u64 = 2032;
+const TOAST_THRESHOLD: u64 = 2032;
 const TOAST_POINTER: u64 = 18;
 const TOAST_CHUNK: u64 = 1996;
 const TOAST_CHUNKS_PER_PAGE: u64 = 4;
@@ -72,6 +72,35 @@ pub fn heap_tuple(attrs: &[Attr], sizes: &[Option<u64>]) -> u64 {
     maxalign(fill(start, attrs, sizes))
 }
 
+/// A row as stored: its part in the heap, and the bytes moved to TOAST.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoredRow {
+    pub heap: u64,
+    pub toast: f64,
+}
+
+/// Move the widest values out of line until the row is under the threshold.
+pub fn stored_row(attrs: &[Attr], sizes: &[Option<u64>]) -> StoredRow {
+    let mut sizes = sizes.to_vec();
+    let mut heap = heap_tuple(attrs, &sizes);
+    let mut toast = 0.0;
+    while heap > TOAST_THRESHOLD {
+        let widest = attrs
+            .iter()
+            .zip(&sizes)
+            .enumerate()
+            .filter(|(_, (attr, _))| attr.len < 0)
+            .filter_map(|(i, (_, size))| Some(((*size)?, i)))
+            .filter(|(size, _)| *size > 24)
+            .max();
+        let Some((size, i)) = widest else { break };
+        toast += toast_bytes_per_value(size);
+        sizes[i] = Some(TOAST_POINTER);
+        heap = heap_tuple(attrs, &sizes);
+    }
+    StoredRow { heap, toast }
+}
+
 /// Aligned size of a B-tree entry. `None` marks a NULL.
 pub fn index_tuple(attrs: &[Attr], sizes: &[Option<u64>]) -> u64 {
     let start = if sizes.iter().any(Option::is_none) {
@@ -127,17 +156,12 @@ pub fn heap_pages(rows: f64, tuple: TupleSize, fillfactor: u64) -> u64 {
     (rows / heap_rows_per_page(tuple, fillfactor)).ceil() as u64
 }
 
-/// Whether adding a value of `size` pushes a row over the TOAST threshold, and
-/// the bytes one such value takes in the TOAST table, uncompressed.
+/// Bytes one value takes in the TOAST table and its index, uncompressed.
 pub fn toast_bytes_per_value(size: u64) -> f64 {
     let chunks = size.div_ceil(TOAST_CHUNK) as f64;
     let page_share = size as f64 / (TOAST_CHUNK * TOAST_CHUNKS_PER_PAGE) as f64;
     // Each chunk also has a 20-byte entry in the TOAST index (90% full).
     page_share * PAGE as f64 + chunks * 22.4
-}
-
-pub fn toast_pointer_size() -> u64 {
-    TOAST_POINTER
 }
 
 /// Input for a B-tree estimate.
@@ -303,5 +327,111 @@ mod tests {
             dedup: true,
         };
         assert_eq!(btree_bytes(keys), PAGE);
+    }
+
+    #[test]
+    fn null_bitmap_outgrows_the_header_padding_after_eight_columns() {
+        // N=1, 8, 9 columns with all nulls results in tuple sizes 24, 24, 32.
+        assert_eq!(heap_tuple(&[INT8; 1], &[None]), 24);
+        assert_eq!(heap_tuple(&[INT8; 8], &[None; 8]), 24);
+        assert_eq!(heap_tuple(&[INT8; 9], &[None; 9]), 32);
+    }
+
+    #[test]
+    fn a_null_key_widens_the_index_entry_header() {
+        // The header is 8 bytes, or 16 when any key is NULL.
+        assert_eq!(index_tuple(&[INT8], &[Some(8)]), 16);
+        assert_eq!(index_tuple(&[INT8], &[None]), 16);
+        assert_eq!(index_tuple(&[INT8, INT8], &[Some(8), None]), 24);
+    }
+
+    #[test]
+    fn wide_rows_take_at_least_one_page_each() {
+        // Two 4080-byte rows with line pointers fill the 8168 usable bytes exactly.
+        assert_eq!(heap_rows_per_page(uniform(4080), 100), 2.0);
+        assert_eq!(heap_rows_per_page(uniform(4088), 100), 1.0);
+        assert_eq!(heap_rows_per_page(uniform(10_000), 100), 1.0);
+        assert_eq!(heap_rows_per_page(uniform(1000), 10), 1.0);
+        assert_eq!(heap_pages(3.0, uniform(10_000), 100), 3);
+    }
+
+    #[test]
+    fn fillfactor_reserves_space_and_is_clamped() {
+        // Values outside 10 to 100 are clamped.
+        let test_cases = vec![
+            (100, 81.0),
+            (70, 57.0),
+            (50, 40.0),
+            (10, 7.0),
+            (0, 7.0),
+            (150, 81.0),
+        ];
+
+        for (fillfactor, rows) in test_cases {
+            assert_eq!(
+                heap_rows_per_page(uniform(96), fillfactor),
+                rows,
+                "fillfactor {fillfactor}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_heap_page_holds_at_most_291_rows() {
+        // Without the limit, 8-byte rows would give 8168 / 12 = 680.
+        assert_eq!(heap_rows_per_page(uniform(24), 100), 291.0);
+        assert_eq!(heap_rows_per_page(uniform(8), 100), 291.0);
+    }
+
+    #[test]
+    fn tuple_size_detects_mixed_widths() {
+        // Mixed widths lose half a row per page: (8168 - 48) / 100.
+        assert!(TupleSize::of(&[]).is_none());
+        assert_eq!(
+            TupleSize::of(&[96, 96]),
+            Some(TupleSize {
+                avg: 96.0,
+                uniform: true
+            })
+        );
+
+        let mixed = TupleSize::of(&[48, 144]).unwrap();
+        assert!(!mixed.uniform);
+        assert_eq!(mixed.avg, 96.0);
+        assert!((heap_rows_per_page(mixed, 100) - 81.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn partly_filled_heap_pages_count_in_full() {
+        // heap_pages rounds up fractional pages; 0 rows is 0 pages.
+        assert_eq!(heap_pages(0.0, uniform(96), 100), 0);
+        assert_eq!(heap_pages(81.0, uniform(96), 100), 1);
+        assert_eq!(heap_pages(82.0, uniform(96), 100), 2);
+    }
+
+    #[test]
+    fn a_small_row_stays_in_the_heap() {
+        let row = stored_row(&[INT8], &[Some(8)]);
+        assert_eq!((row.heap, row.toast), (32, 0.0));
+    }
+
+    #[test]
+    fn a_wide_value_leaves_a_pointer() {
+        // 24 + 8 + 18, aligned
+        let row = stored_row(&[INT8, TEXT], &[Some(8), Some(20_000)]);
+        assert_eq!((row.heap, row.toast), (56, toast_bytes_per_value(20_000)));
+    }
+
+    #[test]
+    fn only_the_widest_value_moves_if_that_is_enough() {
+        let row = stored_row(&[TEXT, TEXT], &[Some(1500), Some(1800)]);
+        let heap = heap_tuple(&[TEXT, TEXT], &[Some(1500), Some(18)]);
+        assert_eq!((row.heap, row.toast), (heap, toast_bytes_per_value(1800)));
+    }
+
+    #[test]
+    fn fixed_width_values_never_move() {
+        let row = stored_row(&[INT8; 300], &[Some(8); 300]);
+        assert_eq!((row.heap, row.toast), (2424, 0.0));
     }
 }

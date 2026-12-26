@@ -252,3 +252,80 @@ async fn backfill_peak_and_growth() -> TestResult {
     assert_close("backfill peak", peak, after - before);
     exec(&c, "drop schema acc_fill cascade").await
 }
+
+#[tokio::test]
+async fn stored_form_of_a_value_is_used() -> TestResult {
+    let c = setup("acc_stored", "
+        create table docs (id bigint, body text);
+        alter table docs alter body set storage external;
+        insert into docs select i, repeat('x', 20000) from generate_series(1, 3000) i;
+        create table refs as select 'pg_class'::regclass as r, ('relation_' || i)::name as n from generate_series(1, 20000) i;
+        analyze docs; analyze refs;
+    ").await?;
+    let before: u64 = number(&c, "select pg_relation_size('docs')::int8").await?;
+    let estimate = c
+        .estimate_add_column("docs", "bigint", false, NewColumnAssumption::Filled, None)
+        .await?
+        .estimated_size_bytes;
+    // Not VACUUM FULL: it keeps old rows while other tests hold snapshots.
+    exec(
+        &c,
+        "create table docs_n (id bigint, body text, n bigint);
+         alter table docs_n alter body set storage external;
+         insert into docs_n select id, body, 1 from docs",
+    )
+    .await?;
+    let after: u64 = number(&c, "select pg_relation_size('docs_n')::int8").await?;
+    assert_close("column next to TOAST", estimate, after - before);
+    for col in &["r", "n"] {
+        let index_est = index(&c, "refs", &[col]).await?;
+        exec(&c, format!("create index zz on refs ({})", col).as_str()).await?;
+        let pg_size: u64 = number(&c, "select pg_relation_size('zz')::int8").await?;
+        assert_close(col, index_est.estimated_size_bytes, pg_size);
+        exec(&c, "drop index zz").await?;
+    }
+    exec(&c, "drop schema acc_stored cascade").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn select_on_a_partitioned_parent_is_enough() -> TestResult {
+    let c = setup(
+        "acc_grant",
+        "
+        create table t (id bigint, note text) partition by range (id);
+        create table t1 partition of t for values from (0) to (15000);
+        create table t2 partition of t for values from (15000) to (30001);
+        insert into t select i, 'note ' || i from generate_series(1, 30000) i;
+        analyze t; analyze t1; analyze t2;
+    ",
+    )
+    .await?;
+    exec(
+        &c,
+        "do $$ begin create role pgse_parent; exception when duplicate_object then null; end $$",
+    )
+    .await?;
+    exec(&c, "grant usage on schema acc_grant to pgse_parent").await?;
+    exec(&c, "grant select on t to pgse_parent").await?;
+    exec(&c, "set role pgse_parent").await?;
+    let c = c.with_exact_count(true);
+    let details = c.estimate_table_size("t").await?.details;
+    assert_eq!(details["row_count_estimate"].as_u64().unwrap(), 30_000);
+    let index_est = index(&c, "t", &["note"]).await?;
+    exec(&c, "reset role").await?;
+    exec(&c, "create index t_note on t (note)").await?;
+    let real: u64 = number(
+        &c,
+        "select sum(pg_relation_size(relid))::int8 from pg_partition_tree('t_note')",
+    )
+    .await?;
+    assert_close(
+        "read through the parent",
+        index_est.estimated_size_bytes,
+        real,
+    );
+    exec(&c, "drop schema acc_grant cascade").await?;
+    exec(&c, "drop role pgse_parent").await?;
+    Ok(())
+}

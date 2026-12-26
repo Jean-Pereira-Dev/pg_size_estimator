@@ -9,6 +9,8 @@ pub struct TypeInfo {
     pub attr: Attr,
     /// Type modifier of a domain, or -1.
     pub typmod: i32,
+    /// Storage as a B-tree key; differs from `attr` only for `name`.
+    pub key_attr: Attr,
     /// `None` when the type has no default B-tree operator class.
     pub btree_dedup: Option<bool>,
 }
@@ -18,6 +20,8 @@ pub struct Column {
     pub name: String,
     pub ty: TypeInfo,
     pub typmod: i32,
+    /// A virtual generated column: computed when read, stored as NULL.
+    pub is_virtual: bool,
 }
 
 /// Per-column planner statistics (`pg_stats`).

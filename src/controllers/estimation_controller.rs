@@ -3,7 +3,7 @@
 use crate::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
 use crate::models::relation::{Column, ColumnStats, Relation, Storage, TypeInfo};
 use crate::services::database_service::{DatabaseService, StatsMap, WidthSample};
-use crate::services::layout::{self, Attr, BtreeKeys, TupleSize, PAGE};
+use crate::services::layout::{self, Attr, BtreeKeys, StoredRow, TupleSize, PAGE};
 use crate::utils::error::AppError;
 use serde_json::json;
 
@@ -80,11 +80,7 @@ impl EstimationController {
         let rel = self.db.relation(name).await?;
         require_kind(&rel, "rpmt", "a table")?;
         let rows: Option<f64> = if self.exact_count {
-            let mut total = 0.0;
-            for s in &rel.storage {
-                total += self.db.exact_count(s).await?;
-            }
-            Some(total)
+            Some(self.db.exact_counts(&rel).await?.values().sum())
         } else {
             rel.storage.iter().map(|s| s.rows).sum()
         };
@@ -123,7 +119,7 @@ impl EstimationController {
         let columns: Vec<&Column> = rel.columns.iter().collect();
         let widths = self.widths(&rel, &columns, &stats, &mut basis).await?;
         let attrs: Vec<Attr> = columns.iter().map(|c| c.ty.attr).collect();
-        let tuple = tuple_size(widths.iter().map(|w| layout::heap_tuple(&attrs, w)));
+        let tuple = tuple_size(widths.iter().map(|w| layout::stored_row(&attrs, w).heap));
         let rows = self.rows(&rel, tuple, &mut basis).await?;
         Ok(heap_bytes(&rel, &rows, tuple))
     }
@@ -140,37 +136,34 @@ impl EstimationController {
         require_kind(&rel, "rp", "a table")?;
         let ty = self.db.type_by_name(column_type).await?;
         let mut basis = Basis::new();
-        let width = new_value_width(&ty, column_type, avg_length, &mut basis)?;
+        let char_bytes = self.db.max_char_bytes().await?;
+        let width = new_value_width(&ty, column_type, avg_length, char_bytes, &mut basis)?;
 
         let stats = self.db.stats(&rel).await?;
         let columns: Vec<&Column> = rel.columns.iter().collect();
         let sample = self.widths(&rel, &columns, &stats, &mut basis).await?;
         let mut attrs: Vec<Attr> = columns.iter().map(|c| c.ty.attr).collect();
-        let before = tuple_size(sample.iter().map(|w| layout::heap_tuple(&attrs, w)));
+        let stored: Vec<StoredRow> = sample
+            .iter()
+            .map(|w| layout::stored_row(&attrs, w))
+            .collect();
+        let before = tuple_size(stored.iter().map(|r| r.heap));
         let rows = self.rows(&rel, before, &mut basis).await?;
         let old_heap = heap_bytes(&rel, &rows, before);
 
         attrs.push(ty.attr);
-        // Heap and TOAST bytes once every row holds a value of `size`.
+        // Heap and added TOAST bytes once every row holds a value of `size`, and
+        // whether values move to TOAST.
         let filled = |size: u64| -> (u64, bool) {
-            let mut toasted = 0usize;
-            let after = tuple_size(sample.iter().map(|w| {
-                let mut row = w.clone();
-                row.push(Some(size));
-                let whole = layout::heap_tuple(&attrs, &row);
-                let pointer = layout::toast_pointer_size();
-                if ty.attr.len < 0 && whole > layout::TOAST_THRESHOLD && size > pointer {
-                    toasted += 1;
-                    row.pop();
-                    row.push(Some(pointer));
-                    layout::heap_tuple(&attrs, &row)
-                } else {
-                    whole
-                }
-            }));
-            let share = toasted as f64 / sample.len().max(1) as f64;
-            let toast = rows.total * share * layout::toast_bytes_per_value(size);
-            (heap_bytes(&rel, &rows, after) + toast as u64, toasted > 0)
+            let after: Vec<StoredRow> = sample
+                .iter()
+                .map(|w| layout::stored_row(&attrs, &[&w[..], &[Some(size)]].concat()))
+                .collect();
+            let moved = after.iter().map(|r| r.toast).sum::<f64>()
+                - stored.iter().map(|r| r.toast).sum::<f64>();
+            let toast = rows.total * moved.max(0.0) / sample.len().max(1) as f64;
+            let heap = heap_bytes(&rel, &rows, tuple_size(after.iter().map(|r| r.heap)));
+            (heap + toast as u64, moved > 0.0)
         };
         let growth = |size| filled(size).0.saturating_sub(old_heap);
 
@@ -254,8 +247,17 @@ impl EstimationController {
                     column.ty.name, column.name
                 )));
             }
-            keys.push(column);
+            if column.is_virtual {
+                return Err(AppError::Validation(format!(
+                    "column '{}' is a virtual generated column, which PostgreSQL cannot index",
+                    column.name
+                )));
+            }
+            let mut key = column.clone();
+            key.ty.attr = key.ty.key_attr;
+            keys.push(key);
         }
+        let keys: Vec<&Column> = keys.iter().collect();
 
         let mut basis = Basis::new();
         let stats = self.db.stats(&rel).await?;
@@ -513,7 +515,7 @@ impl EstimationController {
         let attrs: Vec<Attr> = columns.iter().map(|c| c.ty.attr).collect();
         let sample = self.widths(rel, &columns, stats, &mut Basis::new()).await?;
         Ok(tuple_size(
-            sample.iter().map(|w| layout::heap_tuple(&attrs, w)),
+            sample.iter().map(|w| layout::stored_row(&attrs, w).heap),
         ))
     }
 
@@ -523,11 +525,16 @@ impl EstimationController {
         tuple: TupleSize,
         basis: &mut Basis,
     ) -> Result<RowCounts, AppError> {
+        let counts = if self.exact_count {
+            Some(self.db.exact_counts(rel).await?)
+        } else {
+            None
+        };
         let mut per_storage = Vec::with_capacity(rel.storage.len());
         let mut never_analyzed = 0;
         for s in &rel.storage {
-            per_storage.push(if self.exact_count {
-                self.db.exact_count(s).await?
+            per_storage.push(if let Some(counts) = &counts {
+                counts.get(&s.oid).copied().unwrap_or(0.0)
             } else if let Some(rows) = s.rows {
                 rows
             } else {
@@ -567,8 +574,10 @@ impl EstimationController {
         for c in columns {
             let s = largest.and_then(|s: &Storage| stats.get(&(s.oid, c.name.clone())));
             known.push(match s {
-                Some(s) => (s.avg_width.max(1) as u64, s.null_frac),
-                None => {
+                _ if c.is_virtual => (0, 1.0),
+                // Statistics give the full width of a `name`, not its length.
+                Some(s) if c.ty.attr.len != -2 => (s.avg_width.max(1) as u64, s.null_frac),
+                _ => {
                     if c.ty.attr.len < 0 {
                         from_types.push(c.name.as_str());
                     }
@@ -672,6 +681,7 @@ fn new_value_width(
     ty: &TypeInfo,
     declared: &str,
     avg_length: Option<u32>,
+    char_bytes: u32,
     basis: &mut Basis,
 ) -> Result<Width, AppError> {
     if ty.attr.len > 0 {
@@ -686,8 +696,9 @@ fn new_value_width(
         _ => ty.typmod,
     };
     if let Some(length) = avg_length {
-        if ty.name == "character varying" && typmod > 4 && i64::from(length) > i64::from(typmod - 4)
-        {
+        // The length is in bytes, the limit of the type in characters.
+        let limit = i64::from(typmod - 4) * i64::from(char_bytes);
+        if ty.name == "character varying" && typmod > 4 && i64::from(length) > limit {
             return Err(AppError::Validation(format!(
                 "--avg-length {length} is longer than {declared} allows"
             )));
@@ -701,7 +712,7 @@ fn new_value_width(
         basis.assume(
             width.confidence,
             format!(
-                "average value of {declared} takes {} bytes (range shown for {} to {}); set --avg-length for a precise estimate",
+                "average value of {declared} takes {} bytes (range shown for {} to {}, one byte per character); set --avg-length for a precise estimate",
                 width.typical, width.low, width.high
             ),
         );
@@ -730,14 +741,11 @@ fn stored_width(ty: &TypeInfo, typmod: i32) -> Width {
             Confidence::Low,
         ),
         ("numeric", Some(packed)) => {
-            // Four decimal digits per two bytes, on each side of the point.
-            let precision = (packed >> 16) & 0xffff;
-            let scale = packed & 0x7ff;
-            let digits = precision.saturating_sub(scale).div_ceil(4) + scale.div_ceil(4);
-            let full = 3 + 2 * digits;
+            let full = numeric_size(packed);
             guess(3, full, full, Confidence::Medium)
         }
         ("numeric", None) => guess(3, 9, 19, Confidence::Medium),
+        ("name", _) => guess(2, 17, 64, Confidence::Low),
         ("inet" | "cidr", _) => guess(7, 7, 19, Confidence::Medium),
         _ => guess(
             layout::varlena_size(10),
@@ -748,6 +756,20 @@ fn stored_width(ty: &TypeInfo, typmod: i32) -> Width {
     }
 }
 
+/// Stored size of a full `numeric(p,s)`: a header and two bytes for each group of
+/// four digits on either side of the point. The scale is signed, 11 bits wide.
+fn numeric_size(packed: u64) -> u64 {
+    let precision = ((packed >> 16) & 0xffff) as i64;
+    let raw = (packed & 0x7ff) as i64;
+    let scale = (raw ^ 1024) - 1024;
+    let before = (precision - scale).max(0) as u64;
+    let after = scale.max(0) as u64;
+    // Groups that are always zero are not stored.
+    let zero_groups = (scale - precision).max(0) as u64 / 4 + (-scale).max(0) as u64 / 4;
+    let groups = before.div_ceil(4) + after.div_ceil(4) - zero_groups;
+    3 + 2 * groups.min((precision as u64).div_ceil(4) + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,6 +778,7 @@ mod tests {
         TypeInfo {
             name: name.into(),
             attr: Attr { len, align },
+            key_attr: Attr { len, align },
             typmod: -1,
             btree_dedup: Some(true),
         }
@@ -765,17 +788,17 @@ mod tests {
     fn avg_length_makes_varchar_exact() {
         let mut basis = Basis::new();
         let varchar = ty("character varying", -1, 4);
-        let w = new_value_width(&varchar, "varchar(255)", Some(40), &mut basis).unwrap();
+        let w = new_value_width(&varchar, "varchar(255)", Some(40), 4, &mut basis).unwrap();
         assert_eq!(w, Width::exact(41));
         assert!(basis.assumptions.is_empty());
-        assert!(new_value_width(&varchar, "varchar(10)", Some(40), &mut basis).is_err());
+        assert!(new_value_width(&varchar, "varchar(10)", Some(41), 4, &mut basis).is_err());
     }
 
     #[test]
     fn unknown_length_gives_a_range_and_low_confidence() {
         let mut basis = Basis::new();
         let varchar = ty("character varying", -1, 4);
-        let w = new_value_width(&varchar, "varchar(100)", None, &mut basis).unwrap();
+        let w = new_value_width(&varchar, "varchar(100)", None, 4, &mut basis).unwrap();
         assert_eq!((w.low, w.typical, w.high), (2, 51, 101));
         assert_eq!(basis.confidence, Confidence::Low);
         assert_eq!(basis.assumptions.len(), 1);
@@ -784,14 +807,42 @@ mod tests {
     #[test]
     fn numeric_width_follows_precision() {
         let mut basis = Basis::new();
-        let w = new_value_width(&ty("numeric", -1, 4), "numeric(12,2)", None, &mut basis);
+        let w = new_value_width(&ty("numeric", -1, 4), "numeric(12,2)", None, 4, &mut basis);
         assert_eq!(w.unwrap().high, 11);
     }
 
     #[test]
     fn char_without_length_is_one_character() {
         let mut basis = Basis::new();
-        let w = new_value_width(&ty("character", -1, 4), "char", None, &mut basis);
+        let w = new_value_width(&ty("character", -1, 4), "char", None, 4, &mut basis);
         assert_eq!(w.unwrap(), Width::exact(2));
+    }
+
+    #[test]
+    fn varchar_limits_count_characters_not_bytes() {
+        let mut basis = Basis::new();
+        let varchar = ty("character varying", -1, 4);
+        let mut width = |length, char_bytes| {
+            new_value_width(
+                &varchar,
+                "varchar(20)",
+                Some(length),
+                char_bytes,
+                &mut basis,
+            )
+        };
+        assert_eq!(width(45, 4).unwrap(), Width::exact(46));
+        assert!(width(81, 4).is_err());
+        assert!(width(45, 1).is_err());
+    }
+
+    #[test]
+    fn numeric_size_follows_precision_and_scale() {
+        let packed = |p: i64, s: i64| ((p << 16) | (s & 0x7ff)) as u64;
+        assert_eq!(numeric_size(packed(12, 2)), 11);
+        assert_eq!(numeric_size(packed(5, 0)), 7);
+        assert_eq!(numeric_size(packed(5, -2)), 7);
+        assert_eq!(numeric_size(packed(2, 6)), 5);
+        assert_eq!(numeric_size(packed(38, 10)), 23);
     }
 }

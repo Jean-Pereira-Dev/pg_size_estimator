@@ -10,7 +10,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command as ProcessCommand;
-use tokio_postgres::config::SslMode as DriverSslMode;
+use tokio_postgres::config::{Host, SslMode as DriverSslMode};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Config};
 
@@ -20,6 +20,9 @@ const SAMPLE_PAGES: u64 = 100;
 const SAMPLE_ROWS: i64 = 3000;
 /// Largest partitions sampled; the others are assumed to look alike.
 const SAMPLED_PARTITIONS: usize = 5;
+
+/// How a B-tree stores a `name`.
+const CSTRING: Attr = Attr { len: -2, align: 1 };
 
 /// Sampled widths: one entry per row, one value per column, `None` for NULL.
 pub type WidthSample = Vec<Vec<Option<u64>>>;
@@ -54,12 +57,31 @@ impl DatabaseService {
         if !cfg.dbname.is_empty() {
             config.dbname(&cfg.dbname);
         }
+        if config.get_password().is_none() && !cfg.password.is_empty() {
+            config.password(&cfg.password);
+        }
         config.application_name("pg_size_estimator");
 
-        let uses_socket = config
+        let sockets = config
             .get_hosts()
             .iter()
-            .any(|h| matches!(h, tokio_postgres::config::Host::Unix(_)));
+            .filter(|h| matches!(h, Host::Unix(_)))
+            .count();
+        let uses_socket = sockets > 0;
+        // The driver has one TLS setting for all hosts.
+        if uses_socket && sockets < config.get_hosts().len() {
+            match cfg.sslmode {
+                SslMode::Require | SslMode::VerifyFull => {
+                    return Err(AppError::Validation(
+                        "this sslmode needs TLS for every host, but the DSN lists a socket as well; list only host names".into(),
+                    ));
+                }
+                SslMode::Prefer => {
+                    warn!("not using TLS, because the DSN lists a socket as well as a host name")
+                }
+                SslMode::Disable => {}
+            }
+        }
         config.ssl_mode(match cfg.sslmode {
             // A Unix socket never leaves the machine and has no TLS.
             _ if uses_socket => DriverSslMode::Disable,
@@ -80,7 +102,7 @@ impl DatabaseService {
         let (client, connection) = config
             .connect(connector)
             .await
-            .map_err(|e| AppError::Connection(describe(&e)))?;
+            .map_err(|e| AppError::Connection(connection_error(describe(&e))))?;
         tokio::spawn(async move {
             if let Err(e) = connection.await {
                 warn!("connection closed: {e}");
@@ -90,11 +112,7 @@ impl DatabaseService {
         let db = Self { client };
         db.check_version().await?;
         if let Some(schema) = &cfg.schema {
-            let path = schema
-                .split(',')
-                .map(|s| quote_ident(s.trim()))
-                .collect::<Vec<_>>()
-                .join(", ");
+            let path = search_path(schema);
             db.client
                 .execute("select set_config('search_path', $1, false)", &[&path])
                 .await?;
@@ -192,13 +210,21 @@ impl DatabaseService {
         let mut storage = Vec::new();
         let mut total = 0u64;
         for r in rows {
-            total += r.get::<_, i64>(7).max(0) as u64;
+            // The sizes are NULL if the relation was dropped in the meantime.
+            let (Some(heap), Some(indexes), Some(all)) = (
+                r.get::<_, Option<i64>>(5),
+                r.get::<_, Option<i64>>(6),
+                r.get::<_, Option<i64>>(7),
+            ) else {
+                continue;
+            };
+            total += all.max(0) as u64;
             let relkind = r.get::<_, i8>(2) as u8 as char;
             // Plain inheritance keeps rows in the parent, partitioning does not.
             if !matches!(relkind, 'r' | 'm' | 't') {
                 continue;
             }
-            let pages = r.get::<_, i64>(5).max(0) as u64 / PAGE;
+            let pages = heap.max(0) as u64 / PAGE;
             let (reltuples, relpages): (f64, i64) = (r.get(3), r.get(4));
             // The planner's method: keep the row density, use the current size.
             let row_count = if pages == 0 {
@@ -214,7 +240,7 @@ impl DatabaseService {
                 pages,
                 rows: row_count,
                 fillfactor: r.get::<_, Option<i32>>(8).unwrap_or(100) as u64,
-                index_bytes: r.get::<_, i64>(6).max(0) as u64,
+                index_bytes: indexes.max(0) as u64,
             });
         }
         if kind != 'p' && storage.is_empty() {
@@ -227,7 +253,7 @@ impl DatabaseService {
         let rows = self
             .client
             .query(
-                "select attname::text, atttypid, atttypmod from pg_attribute
+                "select attname::text, atttypid, atttypmod, attgenerated = 'v' from pg_attribute
                  where attrelid = $1 and attnum > 0 and not attisdropped order by attnum",
                 &[&oid],
             )
@@ -245,6 +271,7 @@ impl DatabaseService {
                 name: r.get(0),
                 typmod: if typmod == -1 { ty.typmod } else { typmod },
                 ty,
+                is_virtual: r.get(3),
             });
         }
         Ok(columns)
@@ -275,7 +302,8 @@ impl DatabaseService {
     }
 
     async fn type_info(&self, oid: u32) -> Result<TypeInfo, AppError> {
-        // B-tree support function 4 tells whether equal keys can be merged.
+        // Support function 4 tells whether equal keys can be merged. As in the
+        // server, a class for a binary-compatible type will do.
         let r = self
             .client
             .query_one(
@@ -301,26 +329,52 @@ impl DatabaseService {
                      order by b.depth desc limit 1
                  )
                  select format_type(s.oid, null), s.typlen, s.typalign, s.typmod,
-                        (select exists (select from pg_amproc p
-                                        where p.amprocfamily = oc.opcfamily
-                                          and p.amproclefttype = oc.opcintype
-                                          and p.amprocnum = 4)
-                         from pg_opclass oc join pg_am am on am.oid = oc.opcmethod
-                         where am.amname = 'btree' and oc.opcdefault and oc.opcintype = s.keytype)
-                 from stored s",
+                        k.dedup, k.as_cstring
+                 from stored s
+                 left join lateral (
+                     select exists (
+                                select from pg_amproc p
+                                where p.amprocfamily = oc.opcfamily
+                                  and p.amproclefttype = oc.opcintype
+                                  and p.amprocnum = 4
+                            ) as dedup,
+                            oc.opckeytype = 'cstring'::regtype as as_cstring
+                     from pg_opclass oc
+                     join pg_am am on am.oid = oc.opcmethod
+                     join pg_type t on t.oid = oc.opcintype
+                     where am.amname = 'btree'
+                       and oc.opcdefault
+                       and (oc.opcintype = s.keytype or exists (
+                           select from pg_cast c
+                           where c.castsource = s.keytype
+                             and c.casttarget = oc.opcintype
+                             and c.castmethod = 'b'
+                             and c.castcontext = 'i'
+                       ))
+                     order by (oc.opcintype = s.keytype) desc,
+                              t.typispreferred desc,
+                              oc.oid
+                     limit 1
+                 ) k on true",
                 &[&oid],
             )
             .await?;
+        let attr = Attr {
+            len: r.get(1),
+            align: match r.get::<_, i8>(2) as u8 {
+                b'd' => 8,
+                b'i' => 4,
+                b's' => 2,
+                _ => 1,
+            },
+        };
         Ok(TypeInfo {
             name: r.get(0),
-            attr: Attr {
-                len: r.get(1),
-                align: match r.get::<_, i8>(2) as u8 {
-                    b'd' => 8,
-                    b'i' => 4,
-                    b's' => 2,
-                    _ => 1,
-                },
+            attr,
+            key_attr: if r.get::<_, Option<bool>>(5) == Some(true) {
+                CSTRING
+            } else {
+                attr
             },
             typmod: r.get(3),
             btree_dedup: r.get(4),
@@ -366,36 +420,97 @@ impl DatabaseService {
     ) -> Result<Option<WidthSample>, AppError> {
         let sizes = columns
             .iter()
-            .map(|c| format!("pg_column_size({})", quote_ident(&c.name)))
+            .map(|c| match quote_ident(&c.name) {
+                _ if c.is_virtual => "null::int4".into(),
+                name if c.ty.attr == CSTRING => format!("octet_length({name}::text) + 1"),
+                name => format!("pg_column_size({name})"),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let mut parts: Vec<&Storage> = relation.storage.iter().filter(|s| s.pages > 0).collect();
         parts.sort_by_key(|s| std::cmp::Reverse(s.pages));
-
         let mut sample = Vec::new();
-        for part in parts.into_iter().take(SAMPLED_PARTITIONS) {
+
+        for part in parts.iter().take(SAMPLED_PARTITIONS) {
             let percent = (100.0 * SAMPLE_PAGES as f64 / part.pages as f64).min(100.0);
-            let sql = format!(
-                "select array[{sizes}]::int4[] from only {} tablesample system ({percent}) limit {SAMPLE_ROWS}",
-                part.sql_name
-            );
-            match self.client.query(&sql, &[]).await {
-                Ok(rows) => sample.extend(rows.into_iter().map(|r| {
-                    r.get::<_, Vec<Option<i32>>>(0)
-                        .into_iter()
-                        .map(|v| v.map(|v| v.max(0) as u64))
-                        .collect::<Vec<_>>()
-                })),
-                Err(e) if e.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => return Ok(None),
-                Err(e) => return Err(e.into()),
+            let from = format!("only {}", part.sql_name);
+            match self.sample(&sizes, &from, percent, SAMPLE_ROWS).await? {
+                Some(rows) => sample.extend(rows),
+                // SELECT is usually granted on the parent alone.
+                None if part.oid != relation.oid => {
+                    let pages = parts.iter().map(|s| s.pages).sum::<u64>();
+                    let percent = (100.0 * SAMPLE_PAGES as f64 * SAMPLED_PARTITIONS as f64
+                        / pages as f64)
+                        .min(100.0);
+                    let limit = SAMPLE_ROWS * SAMPLED_PARTITIONS as i64;
+                    return Ok(self
+                        .sample(&sizes, &relation.sql_name, percent, limit)
+                        .await?
+                        .filter(|rows| !rows.is_empty()));
+                }
+                None => return Ok(None),
             }
         }
+
         Ok((!sample.is_empty()).then_some(sample))
     }
 
-    pub async fn exact_count(&self, storage: &Storage) -> Result<f64, AppError> {
-        let sql = format!("select count(*) from only {}", storage.sql_name);
-        Ok(self.client.query_one(&sql, &[]).await?.get::<_, i64>(0) as f64)
+    async fn sample(
+        &self,
+        sizes: &str,
+        from: &str,
+        percent: f64,
+        limit: i64,
+    ) -> Result<Option<WidthSample>, AppError> {
+        let sql = format!(
+            "select array[{sizes}]::int4[] from {from} tablesample system ({percent}) limit {limit}"
+        );
+        match self.client.query(&sql, &[]).await {
+            Ok(rows) => Ok(Some(
+                rows.into_iter()
+                    .map(|r| {
+                        r.get::<_, Vec<Option<i32>>>(0)
+                            .into_iter()
+                            .map(|v| v.map(|v| v.max(0) as u64))
+                            .collect()
+                    })
+                    .collect(),
+            )),
+            Err(e) if e.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Rows per storage relation, read through the parent so that only it needs
+    /// a grant. Relations without rows are absent.
+    pub async fn exact_counts(&self, relation: &Relation) -> Result<HashMap<u32, f64>, AppError> {
+        if relation.storage.len() == 1 && relation.storage[0].oid == relation.oid {
+            let sql = format!("select count(*) from only {}", relation.sql_name);
+            let row = self.client.query_one(&sql, &[]).await?;
+            return Ok(HashMap::from([(relation.oid, row.get::<_, i64>(0) as f64)]));
+        }
+
+        let sql = format!(
+            "select tableoid, count(*) from {} group by tableoid",
+            relation.sql_name
+        );
+        let rows = self.client.query(&sql, &[]).await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get::<_, u32>(0), r.get::<_, i64>(1) as f64))
+            .collect())
+    }
+
+    /// Most bytes one character can take in this database.
+    pub async fn max_char_bytes(&self) -> Result<u32, AppError> {
+        let row = self
+            .client
+            .query_one(
+                "select pg_encoding_max_length(encoding) from pg_database where datname = current_database()",
+                &[],
+            )
+            .await?;
+        Ok(row.get::<_, i32>(0).max(1) as u32)
     }
 
     /// Rows and row bytes whose timestamp falls in the last `days` days.
@@ -497,6 +612,48 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// A `search_path` value from schema names written as in SQL.
+fn search_path(input: &str) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+
+    for c in input.chars() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if c == ',' && !quoted {
+            entries.push(std::mem::take(&mut current));
+        } else {
+            current.push(c);
+        }
+    }
+    entries.push(current);
+
+    entries
+        .into_iter()
+        .map(|entry| entry.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|entry| {
+            let name = match entry.strip_prefix('"').and_then(|e| e.strip_suffix('"')) {
+                Some(inner) => inner.replace("\"\"", "\""),
+                None => entry.to_lowercase(),
+            };
+            quote_ident(&name)
+        })
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+
+/// Explain a certificate that rustls cannot read; libpq accepts it.
+fn connection_error(message: String) -> String {
+    if message.contains("UnsupportedCertVersion") {
+        format!("{}\nhint: the server's certificate uses the old X.509 version 1 format; have it reissued as version 3, or use --sslmode disable if you trust the network (the connection is then not encrypted)", message)
+    } else {
+        message
+    }
+}
+
 /// Directory holding a local server socket for `port`.
 fn detect_socket(port: u16) -> Option<String> {
     let file = format!(".s.PGSQL.{port}");
@@ -518,5 +675,50 @@ fn filesystem_type(path: &str) -> String {
     {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
         _ => "unknown (data directory is not accessible)".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_names_follow_sql_rules() {
+        let cases = [
+            (r#"Sales"#, r#""sales""#),
+            (r#""Sales""#, r#""Sales""#),
+            (r#"a, "B,c""#, r#""a", "B,c""#),
+            (r#""we""ird""#, r#""we""ird""#),
+            (r#"$user,public,"#, r#""$user", "public""#),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(search_path(input), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_socket_in_the_dsn_does_not_switch_off_verification() {
+        let cfg = DatabaseConfig {
+            dsn: Some("host=/nonexistent,localhost user=u dbname=d".into()),
+            sslmode: SslMode::VerifyFull,
+            ..Default::default()
+        };
+        assert!(matches!(
+            DatabaseService::connect(cfg).await,
+            Err(AppError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn old_certificates_get_a_hint() {
+        let msg = "error performing TLS handshake: invalid peer certificate: Other(OtherError(UnsupportedCertVersion))";
+        let result = connection_error(msg.to_string());
+        assert!(result.starts_with(msg));
+        assert!(result.contains("--sslmode disable"));
+        assert_eq!(
+            connection_error("connection refused".to_string()),
+            "connection refused"
+        );
     }
 }

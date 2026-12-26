@@ -1,4 +1,4 @@
-//! Connection settings, resolved in the order: flag, environment, default.
+//! Connection settings, resolved in the order: flag, DSN, environment, default.
 
 use crate::utils::error::AppError;
 use regex::Regex;
@@ -134,7 +134,7 @@ impl DatabaseConfig {
             dsn,
             schema: flags.schema,
             sslmode: sslmode.unwrap_or_default(),
-            sslrootcert: flags.sslrootcert.or_else(|| env(&["PGSSLROOTCERT"])),
+            sslrootcert: flags.sslrootcert,
         };
 
         if let Some(dsn) = cfg.dsn.take() {
@@ -153,24 +153,36 @@ impl DatabaseConfig {
                 )
             })?;
         }
+        cfg.sslrootcert = cfg.sslrootcert.or_else(|| env(&["PGSSLROOTCERT"]));
         Ok(cfg)
     }
 }
 
 /// Remove `name=value` from a URL or key/value DSN and return the value.
 fn take_param(dsn: &str, name: &str) -> (String, Option<String>) {
-    let re = Regex::new(&format!(r"(^|[?&\s]){name}=([^&\s]*)&?")).expect("valid pattern");
-    match re.captures(dsn) {
-        Some(c) => {
-            let value = c[2].trim_matches('\'').to_string();
+    let url = dsn.starts_with("postgres://") || dsn.starts_with("postgresql://");
+    if url {
+        let re = Regex::new(&format!(r"([?&]){name}=([^&]*)&?")).expect("valid pattern");
+        if let Some(cap) = re.captures(dsn) {
+            let val = percent_encoding::percent_decode_str(&cap[2])
+                .decode_utf8_lossy()
+                .into_owned();
             let rest = re
                 .replace(dsn, "$1")
+                .to_string()
                 .trim_end_matches(['?', '&'])
                 .to_string();
-            (rest, Some(value))
+            return (rest, Some(val));
         }
-        None => (dsn.to_string(), None),
+    } else {
+        let re = Regex::new(&format!(r"(^|\s){name}\s*=\s*('[^']*'|\S+)")).expect("valid pattern");
+        if let Some(cap) = re.captures(dsn) {
+            let val = cap[2].trim_matches('\'');
+            let rest = re.replace(dsn, "$1").to_string();
+            return (rest, Some(val.to_string()));
+        }
     }
+    (dsn.to_string(), None)
 }
 
 #[cfg(test)]
@@ -257,5 +269,67 @@ mod tests {
             ..Default::default()
         };
         assert!(!format!("{cfg:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn certificate_comes_from_flag_then_dsn_then_environment() {
+        let cases = [
+            (
+                "postgresql://h/db?sslrootcert=/dsn.pem",
+                Some("/flag.pem"),
+                "/flag.pem",
+            ),
+            ("postgresql://h/db?sslrootcert=/dsn.pem", None, "/dsn.pem"),
+            ("postgresql://h/db", None, "/env.pem"),
+        ];
+
+        for (dsn, flag, expected) in cases {
+            let flags = ConnectionFlags {
+                dsn: Some(dsn.into()),
+                sslrootcert: flag.map(Into::into),
+                ..Default::default()
+            };
+            let env = env(&[("PGSSLROOTCERT", "/env.pem")]);
+            let result = DatabaseConfig::resolve(flags, env).expect("resolve should succeed");
+            assert_eq!(result.sslrootcert.as_deref(), Some(expected));
+        }
+
+        let flags = ConnectionFlags {
+            dbname: Some("db".into()),
+            ..Default::default()
+        };
+        let env = env(&[("PGSSLROOTCERT", "/env.pem")]);
+        let result = DatabaseConfig::resolve(flags, env).expect("resolve should succeed");
+        assert_eq!(result.sslrootcert.as_deref(), Some("/env.pem"));
+    }
+
+    #[test]
+    fn url_parameters_are_percent_decoded() {
+        let dsn = "postgresql://h/db?sslmode=verify-full&sslrootcert=%2Fetc%2Fmy%20ca.pem";
+        let flags = ConnectionFlags {
+            dsn: Some(dsn.into()),
+            ..Default::default()
+        };
+        let env = env(&[]);
+        let result = DatabaseConfig::resolve(flags, env).expect("resolve should succeed");
+
+        assert_eq!(result.sslrootcert.as_deref(), Some("/etc/my ca.pem"));
+        assert_eq!(result.dsn.as_deref(), Some("postgresql://h/db"));
+    }
+
+    #[test]
+    fn key_value_parameters_may_be_quoted() {
+        let (rest1, val1) = take_param(
+            "host=h sslrootcert='/my certs/ca.pem' user=u",
+            "sslrootcert",
+        );
+        assert_eq!(val1, Some("/my certs/ca.pem".to_string()));
+        assert_eq!(
+            rest1.split_whitespace().collect::<Vec<_>>(),
+            vec!["host=h", "user=u"]
+        );
+        let (rest2, val2) = take_param("sslrootcert=/a&b.pem host=h", "sslrootcert");
+        assert_eq!(val2, Some("/a&b.pem".to_string()));
+        assert_eq!(rest2.trim(), "host=h");
     }
 }

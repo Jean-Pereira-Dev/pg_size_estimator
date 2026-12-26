@@ -47,6 +47,15 @@ set_version() {
         /^version = / { print "version = \"" new_version "\""; next }
         { print }
     ' Cargo.toml > Cargo.toml.tmp && mv Cargo.toml.tmp Cargo.toml
+
+    # Keep the lock file in step, or `cargo install --locked` fails
+    if [ -f Cargo.lock ]; then
+        awk -v new_version="$new_version" '
+            found && /^version = / { print "version = \"" new_version "\""; found = 0; next }
+            /^name = "pg_size_estimator"/ { found = 1 }
+            { print }
+        ' Cargo.lock > Cargo.lock.tmp && mv Cargo.lock.tmp Cargo.lock
+    fi
     
     echo -e "${GREEN} Updated Cargo.toml version to: $new_version${NC}"
 }

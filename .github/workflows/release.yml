@@ -63,13 +63,13 @@ jobs:
         run: cargo fmt --all -- --check
         
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
         
       - name: Run unit tests (no database required)
-        run: cargo test --lib --all-features
+        run: cargo test --locked --lib --all-features
         
       - name: Run command-line tests
-        run: cargo test --bins --all-features
+        run: cargo test --locked --bins --all-features
         
       - name: Run security audit
         run: |
@@ -213,7 +213,7 @@ jobs:
             export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
             export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
           fi
-          cargo build --release --target ${{ matrix.target }}
+          cargo build --locked --release --target ${{ matrix.target }}
           
       - name: Create checksums and build info
         shell: bash
@@ -374,7 +374,7 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Create checksums and build info
         shell: bash

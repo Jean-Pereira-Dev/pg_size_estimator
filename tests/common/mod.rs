@@ -55,6 +55,9 @@ pub fn schema_cleanup_guard(schema: &str) -> SchemaCleanupGuard {
 /// tests create and drop schemas.
 pub async fn connect_required() -> Result<DatabaseService, Box<dyn std::error::Error>> {
     let cfg = DatabaseConfig::resolve(ConnectionFlags::default(), |name| {
+        if !name.starts_with("PG") {
+            return None;
+        }
         env::var(name).ok().or_else(|| match name {
             "PGDATABASE" | "PGUSER" | "PGPASSWORD" => Some("dev_test".into()),
             "PGHOST" => Some("localhost".into()),

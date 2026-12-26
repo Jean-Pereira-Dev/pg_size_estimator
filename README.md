@@ -164,7 +164,7 @@ estimate is more than 10% off.
 
 ## Connecting
 
-Settings are taken from the command line first, then the environment.
+Settings are taken from the command line first, then the DSN, then the environment.
 
 | Option | Environment | Default |
 |---|---|---|
