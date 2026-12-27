@@ -230,22 +230,30 @@ certificate. Over an untrusted network, use `verify-full`.
 
 ## How accurate is it?
 
-Measured against real sizes on a difficult table of 2 million rows. The tests cover
-PostgreSQL 15 to 19; the error shown is the largest on any of them:
+Measured against real sizes on tables made to be difficult, with 200 million rows (GIN and
+jsonb: 20 million):
 
-| Estimate | Normal | With `--exact-count` |
-|---|---:|---:|
-| Index on unique values (`id`, `created_at`) | 0.1% | 0.0% |
-| Index on a few repeated values (`status`) | 0.4% | 0.4% |
-| Index on random repeated values (`session_id`) | 2.4% | 0.2% |
-| Index on very uneven values (`customer_id`) | 20.5%, low confidence | 0.1% |
-| New `bigint` column | 2.8% | |
-| New `text` column | 0.7% | |
-| Growth after one year | 0.3% | |
+| Estimate | Real size | Normal | Confidence | With `--exact-count` |
+|---|---:|---:|---|---:|
+| Index on unique values (`created_at`) | 4.2 GB | 0.0% | low | 0.0% |
+| Index on a few repeated values (`status`) | 1.3 GB | 0.4% | high | 0.3% |
+| Index on very uneven values (`customer_id`) | 1.7 GB | 25.1% | low | 0.1% |
+| Index on mixed text (`note`) | 8.3 GB | 72.1% | low | 0.5% |
+| Partial index (`where status = 2`) | 1.0 GB | 0.4% | medium | 0.0% |
+| Index on a jsonb path (`data->>'author'`) | 0.2 GB | 5.8% | low | 2.0% |
+| GIN index on jsonb | 1.8 GB | 47.2% | low | 0.6% |
+| GIN index for full-text search | 0.5 GB | 45.5% | low | 6.1% |
+| New `bigint` column | 1.4 GB | 6.0% | high | |
+| New `text` column | 11.5 GB | 0.9% | high | |
+| Growth after one year | 9.3 GB | 0.3% | medium | |
 
-[ACCURACY.md](ACCURACY.md) has all results for each PostgreSQL version. The same tests run on
-every push. PostgreSQL 14 is still accepted, but it is out of support and no longer
-tested.
+**For a decision about cost, use `--exact-count` unless the confidence is `high`.** Normal
+mode reads only a sample, so it can be far off when values repeat unevenly; it then shows
+a low confidence and a range.
+
+[ACCURACY.md](ACCURACY.md) has all results: every column type, complex indexes, and each
+PostgreSQL version from 15 to 19. The same tests run on every push. PostgreSQL 14 is still
+accepted, but it is out of support and no longer tested.
 
 Every estimate comes with a **confidence** level and a list of the **assumptions**
 behind it:
