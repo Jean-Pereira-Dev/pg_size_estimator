@@ -27,6 +27,7 @@ impl Report {
         };
         let (low, high) = (bound("size_low_bytes"), bound("size_high_bytes"));
         let off = error(out.estimated_size_bytes);
+        assert!(low <= out.estimated_size_bytes && out.estimated_size_bytes <= high);
         let in_range = error(low) <= limit && error(high) >= -limit;
         let ok = in_range && (off.abs() <= limit || out.confidence < Confidence::High);
 

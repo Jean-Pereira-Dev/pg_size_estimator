@@ -373,6 +373,8 @@ impl EstimationController {
                 size += bytes(distinct.typical);
                 high += bytes(distinct.high);
             }
+            // Uncommon keys are spread evenly, so more keys can take slightly less space.
+            (low, high) = (low.min(size), high.max(size));
             if dedup && guessed_distinct {
                 basis.assume(
                     Confidence::Low,
