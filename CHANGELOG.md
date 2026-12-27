@@ -15,6 +15,7 @@
 - TLS: `--sslmode` and `--sslrootcert`.
 - Release files are signed by GitHub; check them with `gh attestation verify`.
 - `--exact-count` counts rows and repeated index keys instead of using statistics.
+- [ACCURACY.md](ACCURACY.md) compares estimates with real sizes on every PostgreSQL version.
 - Index estimates show a size range when the statistics are not precise enough.
 - The peak size while backfilling a new column.
 - Partitions at every level.

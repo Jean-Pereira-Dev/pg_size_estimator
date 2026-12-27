@@ -9,7 +9,7 @@ Needs only Podman:
 ./test_all_versions.sh 200000000 18    # 200 million rows on version 18, up to 60 GB
 ```
 
-GitHub runs the same tests on every push.
+GitHub runs the same tests on every push. The results are in [ACCURACY.md](ACCURACY.md).
 
 ## Unit tests
 

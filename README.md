@@ -211,27 +211,31 @@ certificate. Over an untrusted network, use `verify-full`.
 
 ## How accurate is it?
 
-Measured on PostgreSQL 18 with a table of 2,000,000 orders:
+Measured against real sizes on a difficult table of 2 million rows. The tests cover
+PostgreSQL 15 to 19; the error shown is the largest on any of them:
 
-| Change | Estimate | Real size | Error |
-|---|---:|---:|---:|
-| Index on `customer_id, created_at` | 63,102,976 | 63,102,976 | 0.0% |
-| Index on `created_at` | 44,949,504 | 44,949,504 | 0.0% |
-| Index on `total` (numeric) | 45,006,848 | 45,006,848 | 0.0% |
-| Index on `status` (4 different values) | 13,975,552 | 13,934,592 | +0.3% |
-| Index on `customer_id` (50,000 different values) | 14,745,600 | 14,204,928 | +3.8% |
-| Column `varchar(100)`, 30 bytes on average | 64,806,912 | 64,184,320 | +1.0% |
+| Estimate | Normal | With `--exact-count` |
+|---|---:|---:|
+| Index on unique values (`id`, `created_at`) | 0.1% | 0.0% |
+| Index on a few repeated values (`status`) | 0.4% | 0.4% |
+| Index on random repeated values (`session_id`) | 2.4% | 0.2% |
+| Index on very uneven values (`customer_id`) | 20.5%, low confidence | 0.1% |
+| New `bigint` column | 2.8% | |
+| New `text` column | 0.7% | |
+| Growth after one year | 0.3% | |
 
-The test suite runs on every supported PostgreSQL version (15 to 19) and fails if an
-estimate is more than 10% off. PostgreSQL 14 is still accepted, but it is out of
-support and no longer tested. Every estimate also comes with a **confidence** level and a list of
-the **assumptions** behind it:
+[ACCURACY.md](ACCURACY.md) has all results for each PostgreSQL version. The same tests run on
+every push. PostgreSQL 14 is still accepted, but it is out of support and no longer
+tested.
+
+Every estimate comes with a **confidence** level and a list of the **assumptions**
+behind it:
 
 | Confidence | Meaning |
 |---|---|
 | `measured` | Read from PostgreSQL, not an estimate |
 | `high` | Based on your data and current statistics |
-| `medium` | One reasonable assumption, listed in the output |
+| `medium` | An assumption or a rough statistic may matter; see the output |
 | `low` | Something important is unknown; the output says what to do |
 
 If the table was never analyzed, run `ANALYZE` first, or add `--exact-count`.

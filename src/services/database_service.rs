@@ -539,22 +539,33 @@ impl DatabaseService {
         } else {
             "only "
         };
+        let list = |f: &dyn Fn(usize) -> String| -> String {
+            (0..names.len()).map(f).collect::<Vec<_>>().join(", ")
+        };
+        let keys = list(&|i| format!("k{i}"));
+        // A row value is laid out like an index entry, but has a larger header.
+        // An index stores a `name` as text without padding.
+        let row = list(&|i| {
+            if columns[i].ty.attr == CSTRING {
+                format!("k{i}::text")
+            } else {
+                format!("k{i}")
+            }
+        });
+        let null_header = (23 + names.len().div_ceil(8)).div_ceil(8) * 8;
         let sql = format!(
-            "select part, is_null, n::float8, count(*)::float8
-             from (select t.tableoid as part, {} as is_null, count(*) as n
-                   from {only}{} t group by t.tableoid, {}) k
+            "select part, is_null, n::float8, count(*)::float8,
+                    avg(ceil((pg_column_size(row({row}))
+                              - case when has_null then {null_header} - 16 else 24 - 8 end
+                             ) / 8.0) * 8)::float8
+             from (select part, n, {keys},
+                          num_nonnulls({keys}) = 0 as is_null, num_nulls({keys}) > 0 as has_null
+                   from (select t.tableoid as part, {}, count(*) as n
+                         from {only}{} t group by t.tableoid, {}) g) k
              group by part, is_null, n",
-            names
-                .iter()
-                .map(|n| format!("t.{n} is null"))
-                .collect::<Vec<_>>()
-                .join(" and "),
+            list(&|i| format!("t.{} as k{i}", names[i])),
             relation.sql_name,
-            names
-                .iter()
-                .map(|n| format!("t.{n}"))
-                .collect::<Vec<_>>()
-                .join(", "),
+            list(&|i| format!("t.{}", names[i])),
         );
         let mut counts: HashMap<u32, KeyCounts> = HashMap::new();
         for r in self.client.query(&sql, &[]).await? {
@@ -562,6 +573,7 @@ impl DatabaseService {
             let group = KeyGroup {
                 count: r.get(2),
                 keys: r.get(3),
+                tuple: r.get(4),
             };
             if r.get(1) {
                 part.null_rows += group.count * group.keys;

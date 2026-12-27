@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs every test, including the one that compares all estimates with real sizes,
-# on each supported PostgreSQL version. Needs only Podman; nothing else is touched.
+# on each supported PostgreSQL version, and prints the results as Markdown tables.
+# Needs only Podman; nothing else is touched.
 #
 #   ./test_all_versions.sh                    2 million rows, versions 15 to 19
 #   ./test_all_versions.sh 200000000 18       200 million rows (up to 60 GB), version 18
@@ -13,7 +14,8 @@ versions=("${@:2}")
 
 cd "$(dirname "$0")"
 pod="pgse-test-$$"
-trap 'podman pod rm --force --volumes "$pod" >/dev/null 2>&1 || true' EXIT
+log=$(mktemp)
+trap 'podman pod rm --force "$pod" >/dev/null || true; rm -f "$log"' EXIT
 podman pod create --name "$pod" --shm-size 4g >/dev/null
 
 # CI keeps build.rs from changing build_number.txt.
@@ -26,20 +28,56 @@ podman exec "$pod-rust" bash -c \
 
 failed=()
 for version in "${versions[@]}"; do
-    echo "== PostgreSQL $version"
+    echo "== PostgreSQL $version" | tee -a "$log"
     podman run --detach --pod "$pod" --name "$pod-db" \
         --env POSTGRES_USER=dev_test --env POSTGRES_PASSWORD=dev_test \
         --env POSTGRES_DB=dev_test "docker.io/library/postgres:$version" \
-        -c fsync=off -c max_wal_size=16GB -c maintenance_work_mem=1GB >/dev/null
+        -c fsync=off -c max_wal_size=16GB -c shared_buffers=2GB \
+        -c work_mem=256MB -c maintenance_work_mem=1GB >/dev/null
     until podman exec "$pod-db" pg_isready --quiet --host localhost; do sleep 1; done
 
     podman exec "$pod-rust" bash -c '
         cargo test --locked --release --all-features &&
         cargo test --locked --release --test scale_integration \
             --test large_physical_validation_integration -- --ignored --nocapture
-    ' || failed+=("$version")
+    ' 2>&1 | tee -a "$log" || failed+=("$version")
     podman rm --force --volumes "$pod-db" >/dev/null
 done
+
+# One row per estimate, one column per version: how far it is from the real size.
+table() {
+    awk -v exact="$1" '
+        /^== PostgreSQL/ { version = $3; versions[++nv] = version }
+        / estimated .* actual .* error / {
+            if ((/^  exact /) != exact) next
+            line = $0
+            sub(/^(  exact |index )/, "", line)
+            name = substr(line, 1, index(line, " estimated ") - 1)
+            sub(/ +$/, "", name)
+            split(substr(line, index(line, " actual ") + 8), f, " ")
+            if (!(name in size)) order[++n] = name
+            size[name] = f[1] " " f[2]
+            error[name, version] = f[4]
+            confidence[name] = $NF == "FAILED" ? "FAILED" : $NF
+        }
+        END {
+            printf "| Estimate | Real size |"
+            for (v = 1; v <= nv; v++) printf " PG %s |", versions[v]
+            printf exact ? "\n|---|---:|" : " Confidence |\n|---|---:|"
+            for (v = 1; v <= nv; v++) printf "---:|"
+            print exact ? "" : "---|"
+            for (i = 1; i <= n; i++) {
+                printf "| `%s` | %s |", order[i], size[order[i]]
+                for (v = 1; v <= nv; v++) printf " %s |", error[order[i], versions[v]]
+                print exact ? "" : " " confidence[order[i]] " |"
+            }
+        }' "$log"
+}
+printf '\nNormal mode, %s rows:\n\n' "$rows"
+table 0
+printf '\nWith --exact-count:\n\n'
+table 1
+echo
 
 if [[ ${#failed[@]} -gt 0 ]]; then
     echo "FAILED on PostgreSQL ${failed[*]}" >&2

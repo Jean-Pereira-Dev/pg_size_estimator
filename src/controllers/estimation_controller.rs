@@ -309,7 +309,7 @@ impl EstimationController {
             layout::btree_bytes(&BtreeKeys {
                 groups,
                 null_rows,
-                tuple,
+                uniform: tuple.uniform,
                 dedup,
             })
         };
@@ -368,13 +368,21 @@ impl EstimationController {
                     [Some(s)] if !proven => s.common.iter().map(|f| f * count).collect(),
                     _ => Vec::new(),
                 };
-                let bytes = |keys| btree(layout::skewed_groups(key_rows, keys, &common), null_rows);
-                low += bytes(distinct.low);
-                size += bytes(distinct.typical);
-                high += bytes(distinct.high);
+                let bytes = |keys, spread| {
+                    let groups = layout::skewed_groups(key_rows, keys, tuple.avg, &common, spread);
+                    btree(groups, null_rows)
+                };
+                let typical = bytes(distinct.typical, layout::random_groups);
+                // The real spread is unknown, so the range covers both.
+                let sizes = [distinct.low, distinct.typical, distinct.high].map(|keys| {
+                    let even = bytes(keys, layout::even_groups);
+                    let random = bytes(keys, layout::random_groups);
+                    (even.min(random), even.max(random))
+                });
+                low += sizes.iter().map(|s| s.0).min().unwrap_or(typical);
+                size += typical;
+                high += sizes.iter().map(|s| s.1).max().unwrap_or(typical);
             }
-            // Uncommon keys are spread evenly, so more keys can take slightly less space.
-            (low, high) = (low.min(size), high.max(size));
             if dedup && guessed_distinct {
                 basis.assume(
                     Confidence::Low,
@@ -709,10 +717,20 @@ fn distinct_values(stats: &ColumnStats, count: f64) -> Distinct {
     } else {
         filled
     };
+    // A random row is more likely to hold a common value. If rows are spread at random
+    // with `rate` rows per value, ANALYZE therefore sees `rate + 1` rows per value.
+    let rate = filled / n - 1.0;
+    let corrected = if rate > 1e-6 {
+        filled * -(-rate).exp_m1() / rate
+    } else {
+        filled
+    };
+    let unread = 1.0 - stats.sampled_rows / count;
+    let typical = n + (corrected - n).max(0.0) * unread;
     Distinct {
         low: n / (1.0 + error),
-        typical: n,
-        high: high.min(filled).max(n),
+        typical,
+        high: high.min(filled).max(typical),
     }
 }
 
@@ -743,8 +761,8 @@ fn distinct_keys(stats: &[Option<&ColumnStats>], count: f64, key_rows: f64) -> D
 
 /// Confidence for an uncertain size, or `None` when the range is within 10%.
 fn range_confidence(low: u64, size: u64, high: u64) -> Option<Confidence> {
-    let size = size.max(1) as f64;
-    let error = (high as f64 / size - 1.0).max(1.0 - low as f64 / size);
+    let (low, size, high) = (low.max(1) as f64, size.max(1) as f64, high as f64);
+    let error = (high / size).max(size / low) - 1.0;
     match error {
         e if e <= 0.1 => None,
         e if e <= 0.5 => Some(Confidence::Medium),
@@ -994,6 +1012,15 @@ mod tests {
     }
 
     #[test]
+    fn values_spread_at_random_are_corrected_for_sampling_bias() {
+        // 2 million rows over 400,000 random values: 397,227 occur. PostgreSQL 18
+        // reported n_distinct = -0.168901.
+        let d = distinct_values(&stats(-0.168901, vec![]), 2e6);
+        assert!((d.typical / 397_227.0 - 1.0).abs() < 0.03, "{}", d.typical);
+        assert!(d.low <= d.typical && d.typical <= d.high);
+    }
+
+    #[test]
     fn columns_combine_between_the_most_varied_and_the_product() {
         let (a, b) = (stats(2.0, vec![0.5, 0.5]), stats(3.0, vec![0.4, 0.3, 0.3]));
         let keys = distinct_keys(&[Some(&a), Some(&b)], 1000.0, 1000.0);
@@ -1005,5 +1032,6 @@ mod tests {
         assert_eq!(range_confidence(95, 100, 105), None);
         assert_eq!(range_confidence(100, 100, 140), Some(Confidence::Medium));
         assert_eq!(range_confidence(100, 100, 280), Some(Confidence::Low));
+        assert_eq!(range_confidence(60, 100, 100), Some(Confidence::Low));
     }
 }
