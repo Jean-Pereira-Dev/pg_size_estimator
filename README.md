@@ -109,6 +109,12 @@ pg_size_estimator -d shop index orders 'customer_id,"Created At"'
 Estimates a B-tree index, including the space PostgreSQL saves by merging repeated
 keys. On a partitioned table you get the total for all partitions.
 
+How often values repeat comes from PostgreSQL's statistics, which are a rough guess
+on large tables. If that matters, the confidence drops and `size_low_bytes` and
+`size_high_bytes` show the possible range. For a precise answer, add `--exact-count`:
+it counts the repeated values, but reads the whole table and may use temporary disk
+space for sorting.
+
 ### `column`: what does a new column cost?
 
 ```console
@@ -234,7 +240,7 @@ If the table was never analyzed, run `ANALYZE` first, or add `--exact-count`.
 
 1. **Read the facts.** Type sizes, alignment, row counts and partitions come from
    the PostgreSQL catalog. The number of different values comes from `pg_stats`.
-2. **Sample the data.** The tool reads how many bytes values take in about 100
+2. **Sample the data.** The tool reads how many bytes values take in about 500
    random pages. It reads sizes, never the values themselves.
 3. **Lay out the pages.** The same rules PostgreSQL uses (headers, alignment, NULL
    bitmaps, fillfactor, deduplication) give the number of rows per page, and so the
@@ -252,7 +258,9 @@ rejects any write.
 - Compression of large values (TOAST) is not modelled, so long text and JSON may
   take less space than estimated.
 - For index columns that depend on each other, such as city and country, the
-  estimate can be too high.
+  estimate can be too high unless you use `--exact-count`.
+- While an older transaction is open, PostgreSQL also puts recently deleted rows into
+  a new index, which then gets larger than estimated.
 - PostgreSQL 16 and newer may add up to 512 kB of empty pages to a table after a
   bulk load.
 - Only the default 8 kB block size is supported.

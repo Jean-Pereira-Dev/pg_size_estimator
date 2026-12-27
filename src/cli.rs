@@ -22,7 +22,7 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, default_value = "human")]
     pub output: Output,
 
-    /// Count rows with count(*) instead of using planner statistics (slow on large tables)
+    /// Count rows and repeated index keys instead of using planner statistics (reads the whole table)
     #[arg(long, global = true)]
     pub exact_count: bool,
 

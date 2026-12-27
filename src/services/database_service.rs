@@ -2,7 +2,7 @@
 
 use crate::config::database::{DatabaseConfig, SslMode};
 use crate::models::relation::{Column, ColumnStats, Relation, Storage, TypeInfo};
-use crate::services::layout::{Attr, PAGE};
+use crate::services::layout::{Attr, KeyGroup, PAGE};
 use crate::services::tls;
 use crate::utils::error::{describe, AppError};
 use log::{info, warn};
@@ -16,8 +16,9 @@ use tokio_postgres::{Client, Config};
 
 const MIN_VERSION: i32 = 140_000;
 /// Pages read per table or partition when sampling row widths.
-const SAMPLE_PAGES: u64 = 100;
-const SAMPLE_ROWS: i64 = 3000;
+const SAMPLE_PAGES: u64 = 500;
+/// Rows kept from those pages, spread evenly over them.
+const SAMPLE_ROWS: u64 = 10_000;
 /// Largest partitions sampled; the others are assumed to look alike.
 const SAMPLED_PARTITIONS: usize = 5;
 
@@ -29,6 +30,14 @@ pub type WidthSample = Vec<Vec<Option<u64>>>;
 
 /// Statistics by relation OID and column name.
 pub type StatsMap = HashMap<(u32, String), ColumnStats>;
+
+/// How often the keys of an index occur in one table or partition.
+#[derive(Debug, Clone, Default)]
+pub struct KeyCounts {
+    pub groups: Vec<KeyGroup>,
+    /// Rows where every key column is NULL.
+    pub null_rows: f64,
+}
 
 pub struct DatabaseService {
     client: Client,
@@ -388,10 +397,14 @@ impl DatabaseService {
         let rows = self
             .client
             .query(
-                "select c.oid, s.attname::text, s.avg_width, s.null_frac::float8, s.n_distinct::float8
+                "select c.oid, s.attname::text, s.avg_width, s.null_frac::float8, s.n_distinct::float8,
+                        coalesce(s.most_common_freqs::float8[], '{}'),
+                        300 * coalesce(nullif(a.attstattarget::int, -1),
+                                       current_setting('default_statistics_target')::int)::float8
                  from pg_class c
                  join pg_namespace n on n.oid = c.relnamespace
                  join pg_stats s on s.schemaname = n.nspname and s.tablename = c.relname
+                 join pg_attribute a on a.attrelid = c.oid and a.attname = s.attname
                  where c.oid = any($1) and not s.inherited",
                 &[&oids],
             )
@@ -405,6 +418,8 @@ impl DatabaseService {
                         avg_width: r.get(2),
                         null_frac: r.get(3),
                         n_distinct: r.get(4),
+                        common: r.get(5),
+                        sampled_rows: r.get(6),
                     },
                 )
             })
@@ -413,11 +428,14 @@ impl DatabaseService {
 
     /// Stored widths of `columns` in a small random sample of pages. Returns
     /// `None` when the user may not read them or the sample came back empty.
+    /// `thorough` reads ten times as many pages.
     pub async fn sample_widths(
         &self,
         relation: &Relation,
         columns: &[&Column],
+        thorough: bool,
     ) -> Result<Option<WidthSample>, AppError> {
+        let pages_wanted = SAMPLE_PAGES * if thorough { 10 } else { 1 };
         let sizes = columns
             .iter()
             .map(|c| match quote_ident(&c.name) {
@@ -432,19 +450,22 @@ impl DatabaseService {
         let mut sample = Vec::new();
 
         for part in parts.iter().take(SAMPLED_PARTITIONS) {
-            let percent = (100.0 * SAMPLE_PAGES as f64 / part.pages as f64).min(100.0);
+            let percent = (100.0 * pages_wanted as f64 / part.pages as f64).min(100.0);
             let from = format!("only {}", part.sql_name);
-            match self.sample(&sizes, &from, percent, SAMPLE_ROWS).await? {
+            match self
+                .sample(&sizes, &from, percent, part.pages, SAMPLE_ROWS)
+                .await?
+            {
                 Some(rows) => sample.extend(rows),
                 // SELECT is usually granted on the parent alone.
                 None if part.oid != relation.oid => {
                     let pages = parts.iter().map(|s| s.pages).sum::<u64>();
-                    let percent = (100.0 * SAMPLE_PAGES as f64 * SAMPLED_PARTITIONS as f64
+                    let percent = (100.0 * pages_wanted as f64 * SAMPLED_PARTITIONS as f64
                         / pages as f64)
                         .min(100.0);
-                    let limit = SAMPLE_ROWS * SAMPLED_PARTITIONS as i64;
+                    let wanted = SAMPLE_ROWS * SAMPLED_PARTITIONS as u64;
                     return Ok(self
-                        .sample(&sizes, &relation.sql_name, percent, limit)
+                        .sample(&sizes, &relation.sql_name, percent, pages, wanted)
                         .await?
                         .filter(|rows| !rows.is_empty()));
                 }
@@ -460,10 +481,15 @@ impl DatabaseService {
         sizes: &str,
         from: &str,
         percent: f64,
-        limit: i64,
+        pages: u64,
+        wanted: u64,
     ) -> Result<Option<WidthSample>, AppError> {
+        // Pages arrive in table order, so a LIMIT would keep only the oldest rows.
+        // Thin out at random instead, from an assumed 100 rows per page.
+        let sampled = pages as f64 * percent / 100.0;
+        let keep = (wanted as f64 / (sampled * 100.0).max(1.0)).min(1.0);
         let sql = format!(
-            "select array[{sizes}]::int4[] from {from} tablesample system ({percent}) limit {limit}"
+            "select array[{sizes}]::int4[] from {from} tablesample system ({percent}) where random() < {keep}"
         );
         match self.client.query(&sql, &[]).await {
             Ok(rows) => Ok(Some(
@@ -499,6 +525,75 @@ impl DatabaseService {
             .into_iter()
             .map(|r| (r.get::<_, u32>(0), r.get::<_, i64>(1) as f64))
             .collect())
+    }
+
+    /// How often each key occurs, per storage relation. Reads the whole table.
+    pub async fn key_counts(
+        &self,
+        relation: &Relation,
+        columns: &[&Column],
+    ) -> Result<HashMap<u32, KeyCounts>, AppError> {
+        let names: Vec<String> = columns.iter().map(|c| quote_ident(&c.name)).collect();
+        let only = if relation.is_partitioned() {
+            ""
+        } else {
+            "only "
+        };
+        let sql = format!(
+            "select part, is_null, n::float8, count(*)::float8
+             from (select t.tableoid as part, {} as is_null, count(*) as n
+                   from {only}{} t group by t.tableoid, {}) k
+             group by part, is_null, n",
+            names
+                .iter()
+                .map(|n| format!("t.{n} is null"))
+                .collect::<Vec<_>>()
+                .join(" and "),
+            relation.sql_name,
+            names
+                .iter()
+                .map(|n| format!("t.{n}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        let mut counts: HashMap<u32, KeyCounts> = HashMap::new();
+        for r in self.client.query(&sql, &[]).await? {
+            let part = counts.entry(r.get(0)).or_default();
+            let group = KeyGroup {
+                count: r.get(2),
+                keys: r.get(3),
+            };
+            if r.get(1) {
+                part.null_rows += group.count * group.keys;
+            } else {
+                part.groups.push(group);
+            }
+        }
+        Ok(counts)
+    }
+
+    /// Column sets that a unique index or primary key covers, by relation OID.
+    pub async fn unique_columns(
+        &self,
+        relation: &Relation,
+    ) -> Result<Vec<(u32, Vec<String>)>, AppError> {
+        let oids: Vec<u32> = relation.storage.iter().map(|s| s.oid).collect();
+        let rows = self
+            .client
+            .query(
+                "select i.indrelid, array_agg(a.attname::text)
+                 from pg_index i
+                 cross join lateral unnest(i.indkey::int2[]) with ordinality k(attnum, n)
+                 left join pg_attribute a
+                        on a.attrelid = i.indrelid and a.attnum = k.attnum and k.attnum > 0
+                 where i.indrelid = any($1) and i.indisunique and i.indisvalid
+                   and i.indpred is null and k.n <= i.indnkeyatts
+                 group by i.indexrelid, i.indrelid
+                 having bool_and(a.attname is not null)",
+                &[&oids],
+            )
+            .await?;
+        Ok(rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 
     /// Most bytes one character can take in this database.

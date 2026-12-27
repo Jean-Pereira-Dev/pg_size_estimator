@@ -164,39 +164,100 @@ pub fn toast_bytes_per_value(size: u64) -> f64 {
     page_share * PAGE as f64 + chunks * 22.4
 }
 
+/// Keys that each occur `count` times.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KeyGroup {
+    /// Rows per key.
+    pub count: f64,
+    /// Number of keys in the group.
+    pub keys: f64,
+}
+
+/// Spreads rows evenly over distinct keys.
+pub fn even_groups(rows: f64, distinct: f64) -> Vec<KeyGroup> {
+    if rows < 1.0 {
+        return Vec::new();
+    }
+
+    let distinct = distinct.clamp(1.0, rows);
+    let average = rows / distinct;
+    let low = average.floor();
+    let share = average - low;
+
+    let mut groups = vec![KeyGroup {
+        count: low,
+        keys: distinct * (1.0 - share),
+    }];
+
+    if share > 0.0 {
+        groups.push(KeyGroup {
+            count: low + 1.0,
+            keys: distinct * share,
+        });
+    }
+
+    groups
+}
+
+/// Groups common keys individually and spreads the remaining rows evenly.
+pub fn skewed_groups(rows: f64, distinct: f64, common: &[f64]) -> Vec<KeyGroup> {
+    let mut groups = Vec::new();
+    let mut used_rows = 0.0;
+
+    for &count in common {
+        if count >= 1.0 {
+            groups.push(KeyGroup { count, keys: 1.0 });
+            used_rows += count;
+        }
+    }
+
+    let remaining_rows = (rows - used_rows).max(0.0);
+    let remaining_keys = (distinct - groups.len() as f64).max(1.0);
+    groups.extend(even_groups(remaining_rows, remaining_keys));
+    groups
+}
+
+/// Sums leaf bytes across all key groups.
+fn groups_bytes(groups: &[KeyGroup], tuple: f64) -> f64 {
+    groups
+        .iter()
+        .map(|group| group.keys * posting_bytes(group.count, tuple))
+        .sum()
+}
+
 /// Input for a B-tree estimate.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BtreeKeys {
-    /// Rows with at least one non-NULL key column.
-    pub rows: f64,
+    /// Keys with at least one non-NULL column.
+    pub groups: Vec<KeyGroup>,
     /// Rows where every key column is NULL.
     pub null_rows: f64,
-    /// Distinct keys among `rows`.
-    pub distinct: f64,
     pub tuple: TupleSize,
     /// Whether PostgreSQL can merge equal keys into posting lists.
     pub dedup: bool,
 }
 
 /// Size of a B-tree as written by CREATE INDEX with the default fillfactor.
-pub fn btree_bytes(keys: BtreeKeys) -> u64 {
-    let total = keys.rows + keys.null_rows;
+pub fn btree_bytes(keys: &BtreeKeys) -> u64 {
+    let rows: f64 = keys.groups.iter().map(|g| g.count * g.keys).sum();
+    let distinct: f64 = keys.groups.iter().map(|g| g.keys).sum();
+    let total = rows + keys.null_rows;
     if total < 1.0 {
         return PAGE; // metapage only
     }
     let null_tuple = maxalign(INDEX_TUPLE_HEADER + 4) as f64;
     let leaf_space = (BTREE_USABLE - BTREE_LEAF_FREE) as f64;
 
-    let repeated = keys.rows > keys.distinct * 1.01 || keys.null_rows > 1.0;
+    let repeated = rows > distinct * 1.01 || keys.null_rows > 1.0;
     let mut leaf = if keys.dedup && repeated {
-        let bytes = equal_keys_bytes(keys.rows, keys.distinct, keys.tuple.avg)
-            + equal_keys_bytes(keys.null_rows, 1.0, null_tuple);
+        let bytes =
+            groups_bytes(&keys.groups, keys.tuple.avg) + posting_bytes(keys.null_rows, null_tuple);
         (bytes / leaf_space).ceil()
     } else if keys.tuple.uniform && keys.null_rows < 1.0 {
         let per_page = (leaf_space / (keys.tuple.avg + LINE_POINTER as f64)).floor();
         (total / per_page.max(1.0)).ceil()
     } else {
-        let avg = (keys.rows * keys.tuple.avg + keys.null_rows * null_tuple) / total;
+        let avg = (rows * keys.tuple.avg + keys.null_rows * null_tuple) / total;
         let item = avg + LINE_POINTER as f64;
         let per_page = leaf_space / item - 0.5;
         (total / per_page.max(1.0)).ceil()
@@ -215,18 +276,6 @@ pub fn btree_bytes(keys: BtreeKeys) -> u64 {
         pages += leaf;
     }
     pages as u64 * PAGE
-}
-
-/// Leaf bytes for `rows` entries spread evenly over `distinct` keys.
-fn equal_keys_bytes(rows: f64, distinct: f64, tuple: f64) -> f64 {
-    if rows < 1.0 {
-        return 0.0;
-    }
-    let distinct = distinct.clamp(1.0, rows);
-    let per_key = rows / distinct;
-    let low = per_key.floor();
-    let share = per_key - low;
-    distinct * ((1.0 - share) * posting_bytes(low, tuple) + share * posting_bytes(low + 1.0, tuple))
 }
 
 /// Leaf bytes for one key that occurs `count` times.
@@ -292,41 +341,38 @@ mod tests {
     #[test]
     fn unique_bigint_index_matches_a_known_index() {
         let keys = BtreeKeys {
-            rows: 200_000.0,
+            groups: even_groups(200_000.0, 200_000.0),
             null_rows: 0.0,
-            distinct: 200_000.0,
             tuple: uniform(index_tuple(&[INT8], &[Some(8)])),
             dedup: true,
         };
-        assert_eq!(btree_bytes(keys), 551 * PAGE);
+        assert_eq!(btree_bytes(&keys), 551 * PAGE);
     }
 
     #[test]
     fn repeated_keys_are_smaller_only_with_deduplication() {
         let keys = BtreeKeys {
-            rows: 200_000.0,
+            groups: even_groups(200_000.0, 5.0),
             null_rows: 0.0,
-            distinct: 5.0,
             tuple: uniform(16),
             dedup: true,
         };
         let without = BtreeKeys {
             dedup: false,
-            ..keys
+            ..keys.clone()
         };
-        assert!(btree_bytes(keys) * 3 < btree_bytes(without) + PAGE * 10);
+        assert!(btree_bytes(&keys) * 3 < btree_bytes(&without) + PAGE * 10);
     }
 
     #[test]
     fn empty_index_is_one_page() {
         let keys = BtreeKeys {
-            rows: 0.0,
+            groups: even_groups(0.0, 0.0),
             null_rows: 0.0,
-            distinct: 0.0,
             tuple: uniform(16),
             dedup: true,
         };
-        assert_eq!(btree_bytes(keys), PAGE);
+        assert_eq!(btree_bytes(&keys), PAGE);
     }
 
     #[test]
@@ -433,5 +479,43 @@ mod tests {
     fn fixed_width_values_never_move() {
         let row = stored_row(&[INT8; 300], &[Some(8); 300]);
         assert_eq!((row.heap, row.toast), (2424, 0.0));
+    }
+
+    #[test]
+    fn even_groups_split() {
+        let groups = even_groups(10.0, 4.0);
+        assert_eq!(groups.len(), 2);
+        assert!((groups[0].count - 2.0).abs() < 1e-6);
+        assert!((groups[0].keys - 2.0).abs() < 1e-6);
+        assert!((groups[1].count - 3.0).abs() < 1e-6);
+        assert!((groups[1].keys - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn even_groups_bounds() {
+        assert!(even_groups(0.0, 5.0).is_empty());
+
+        let groups = even_groups(5.0, 100.0);
+        assert_eq!(groups.len(), 1);
+        assert!((groups[0].count - 1.0).abs() < 1e-6);
+        assert!((groups[0].keys - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn skewed_groups_totals() {
+        let groups = skewed_groups(1000.0, 101.0, &[600.0, 200.0]);
+        let rows: f64 = groups.iter().map(|g| g.count * g.keys).sum();
+        let keys: f64 = groups.iter().map(|g| g.keys).sum();
+
+        assert!((rows - 1000.0).abs() < 1e-6);
+        assert!((keys - 101.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn skewed_groups_single_key() {
+        let groups = skewed_groups(100.0, 1.0, &[100.0]);
+        let rows: f64 = groups.iter().map(|g| g.count * g.keys).sum();
+
+        assert!((rows - 100.0).abs() < 1e-6);
     }
 }

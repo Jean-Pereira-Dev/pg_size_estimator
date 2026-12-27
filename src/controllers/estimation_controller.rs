@@ -38,6 +38,24 @@ impl Width {
     }
 }
 
+/// Number of different keys, and the limits it may lie between.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Distinct {
+    low: f64,
+    typical: f64,
+    high: f64,
+}
+
+impl Distinct {
+    fn exactly(n: f64) -> Self {
+        Self {
+            low: n,
+            typical: n,
+            high: n,
+        }
+    }
+}
+
 /// Collects what an estimate depends on.
 struct Basis {
     confidence: Confidence,
@@ -286,64 +304,86 @@ impl EstimationController {
             );
         }
 
-        let heap_tuple = self.whole_row_size(&rel, &stats).await?;
-        let rows = self.rows(&rel, heap_tuple, &mut basis).await?;
         let dedup = keys.iter().all(|c| c.ty.btree_dedup == Some(true));
-
-        let mut size = 0;
-        let mut guessed_distinct = false;
-        let mut combined = false;
-        for (storage, count) in rel.storage.iter().zip(&rows.per_storage) {
-            let column_stats: Vec<Option<&ColumnStats>> = keys
-                .iter()
-                .map(|c| stats.get(&(storage.oid, c.name.clone())))
-                .collect();
-            let null_share = match column_stats[..] {
-                [Some(s)] => s.null_frac,
-                _ => null_only,
-            };
-            let null_rows = (count * null_share).round();
-            let key_rows = count - null_rows;
-            let mut distinct = 1.0;
-            let mut unique = false;
-            for s in &column_stats {
-                let d = match s {
-                    Some(s) if s.n_distinct < 0.0 => -s.n_distinct * count,
-                    Some(s) if s.n_distinct > 0.0 => {
-                        s.n_distinct
-                            + if keys.len() > 1 && s.null_frac > 0.0 {
-                                1.0
-                            } else {
-                                0.0
-                            }
-                    }
-                    _ => {
-                        guessed_distinct |= *count > 0.0;
-                        *count
-                    }
-                };
-                unique |= d >= key_rows * 0.99;
-                distinct *= d.max(1.0);
-            }
-            combined |= keys.len() > 1 && !unique;
-            size += layout::btree_bytes(BtreeKeys {
-                rows: key_rows,
+        let btree = |groups, null_rows| {
+            layout::btree_bytes(&BtreeKeys {
+                groups,
                 null_rows,
-                distinct: distinct.min(key_rows),
                 tuple,
                 dedup,
-            });
-        }
-        if dedup && guessed_distinct {
-            basis.assume(
-                Confidence::Low,
-                "no statistics on repeated values, so every key is assumed unique; run ANALYZE",
-            );
-        } else if dedup && combined {
-            basis.assume(
-                Confidence::Medium,
-                "values of the key columns are assumed to be independent of each other",
-            );
+            })
+        };
+
+        let (mut low, mut size, mut high) = (0, 0, 0);
+        let total_rows;
+        if self.exact_count && dedup {
+            let mut counts = self.db.key_counts(&rel, &keys).await?;
+            total_rows = counts
+                .values()
+                .map(|c| c.null_rows + c.groups.iter().map(|g| g.count * g.keys).sum::<f64>())
+                .sum();
+            for storage in &rel.storage {
+                let c = counts.remove(&storage.oid).unwrap_or_default();
+                size += btree(c.groups, c.null_rows);
+            }
+            (low, high) = (size, size);
+            if total_rows == 0.0 {
+                basis.assume(Confidence::High, "the table is empty");
+            }
+        } else {
+            let heap_tuple = self.whole_row_size(&rel, &stats).await?;
+            let rows = self.rows(&rel, heap_tuple, &mut basis).await?;
+            total_rows = rows.total;
+            let unique = self.db.unique_columns(&rel).await?;
+            let mut guessed_distinct = false;
+            for (storage, count) in rel.storage.iter().zip(&rows.per_storage) {
+                let column_stats: Vec<Option<&ColumnStats>> = keys
+                    .iter()
+                    .map(|c| stats.get(&(storage.oid, c.name.clone())))
+                    .collect();
+                let null_share = match column_stats[..] {
+                    [Some(s)] => s.null_frac,
+                    _ => null_only,
+                };
+                let null_rows = (count * null_share).round();
+                let key_rows = (count - null_rows).max(0.0);
+                // A unique index allows repeated NULLs.
+                let no_nulls = column_stats
+                    .iter()
+                    .all(|s| s.is_some_and(|s| s.null_frac == 0.0));
+                let proven = (keys.len() == 1 || no_nulls)
+                    && unique.iter().any(|(oid, names)| {
+                        *oid == storage.oid
+                            && names.iter().all(|n| keys.iter().any(|k| k.name == *n))
+                    });
+                if !proven && *count > 0.0 {
+                    guessed_distinct |= column_stats.iter().any(Option::is_none);
+                }
+                let distinct = if proven {
+                    Distinct::exactly(key_rows)
+                } else {
+                    distinct_keys(&column_stats, *count, key_rows)
+                };
+                let common: Vec<f64> = match column_stats[..] {
+                    [Some(s)] if !proven => s.common.iter().map(|f| f * count).collect(),
+                    _ => Vec::new(),
+                };
+                let bytes = |keys| btree(layout::skewed_groups(key_rows, keys, &common), null_rows);
+                low += bytes(distinct.low);
+                size += bytes(distinct.typical);
+                high += bytes(distinct.high);
+            }
+            if dedup && guessed_distinct {
+                basis.assume(
+                    Confidence::Low,
+                    "no statistics on repeated values, so every key is assumed unique; run ANALYZE",
+                );
+            } else if let Some(confidence) = range_confidence(low, size, high) {
+                basis.assume(
+                    confidence,
+                    "PostgreSQL's statistics cannot tell precisely how often values repeat (see the size range); --exact-count counts them, but reads the whole table",
+                );
+            }
         }
 
         Ok(EstimationOutput {
@@ -357,9 +397,11 @@ impl EstimationController {
             },
             assumptions: basis.assumptions,
             details: json!({
-                "rows": rows.total as u64,
+                "rows": total_rows as u64,
                 "partitioned": rel.is_partitioned(),
                 "partitions": rel.partition_count(),
+                "size_low_bytes": low,
+                "size_high_bytes": high,
                 "per_key_bytes": tuple.avg.round() as u64,
                 "deduplication": dedup,
                 "btree_page_size": PAGE,
@@ -565,7 +607,11 @@ impl EstimationController {
         stats: &StatsMap,
         basis: &mut Basis,
     ) -> Result<WidthSample, AppError> {
-        if let Some(sample) = self.db.sample_widths(rel, columns).await? {
+        if let Some(sample) = self
+            .db
+            .sample_widths(rel, columns, self.exact_count)
+            .await?
+        {
             return Ok(sample);
         }
         let largest = rel.storage.iter().max_by_key(|s| s.pages);
@@ -634,6 +680,74 @@ fn require_kind(rel: &Relation, kinds: &str, wanted: &str) -> Result<(), AppErro
         "'{}' is {actual}, not {wanted}",
         rel.name
     )))
+}
+
+/// Different values of one column. ANALYZE derives the number from pairs of equal
+/// values in its sample: few pairs mean a rough guess, and when some values are far
+/// more common than others, rare values go unnoticed.
+fn distinct_values(stats: &ColumnStats, count: f64) -> Distinct {
+    let filled = count * (1.0 - stats.null_frac);
+    let n = if stats.n_distinct < 0.0 {
+        -stats.n_distinct * count
+    } else {
+        stats.n_distinct
+    }
+    .clamp(1.0, filled.max(1.0));
+    if stats.sampled_rows >= count || stats.common.len() as f64 >= n {
+        return Distinct::exactly(n); // every row was read, or every value is listed
+    }
+    let sampled = stats.sampled_rows * (1.0 - stats.null_frac);
+    let error = 2.0 / (sampled * sampled / (2.0 * n)).sqrt();
+    let high = if !stats.common.is_empty() {
+        // Values not in the sample hold about as many rows as those seen once,
+        // and at most `n` values were seen once.
+        n + filled * (n / sampled).min(1.0)
+    } else if error < 1.0 {
+        n / (1.0 - error)
+    } else {
+        filled
+    };
+    Distinct {
+        low: n / (1.0 + error),
+        typical: n,
+        high: high.min(filled).max(n),
+    }
+}
+
+/// Different keys over all columns: at least as many as the most varied column has,
+/// at most every combination, which is also the best guess.
+fn distinct_keys(stats: &[Option<&ColumnStats>], count: f64, key_rows: f64) -> Distinct {
+    let mut keys = Distinct::exactly(1.0);
+    for s in stats {
+        let d = match s {
+            Some(s) => distinct_values(s, count),
+            None => Distinct::exactly(count),
+        };
+        // In a key of several columns, NULL is one more value.
+        let null = match s {
+            Some(s) if stats.len() > 1 && s.null_frac > 0.0 => 1.0,
+            _ => 0.0,
+        };
+        keys.low = keys.low.max(d.low + null);
+        keys.typical *= d.typical + null;
+        keys.high *= d.high + null;
+    }
+    Distinct {
+        low: keys.low.min(key_rows),
+        typical: keys.typical.min(key_rows),
+        high: keys.high.min(key_rows),
+    }
+}
+
+/// Confidence for an uncertain size, or `None` when the range is within 10%.
+fn range_confidence(low: u64, size: u64, high: u64) -> Option<Confidence> {
+    let size = size.max(1) as f64;
+    let error = (high as f64 / size - 1.0).max(1.0 - low as f64 / size);
+    match error {
+        e if e <= 0.1 => None,
+        e if e <= 0.5 => Some(Confidence::Medium),
+        _ => Some(Confidence::Low),
+    }
 }
 
 fn index_bytes(rel: &Relation) -> u64 {
@@ -844,5 +958,50 @@ mod tests {
         assert_eq!(numeric_size(packed(5, -2)), 7);
         assert_eq!(numeric_size(packed(2, 6)), 5);
         assert_eq!(numeric_size(packed(38, 10)), 23);
+    }
+
+    fn stats(n_distinct: f64, common: Vec<f64>) -> ColumnStats {
+        ColumnStats {
+            avg_width: 4,
+            null_frac: 0.0,
+            n_distinct,
+            common,
+            sampled_rows: 30_000.0,
+        }
+    }
+
+    #[test]
+    fn distinct_values_are_certain_only_when_all_were_seen() {
+        let few = distinct_values(&stats(2.0, vec![0.6, 0.4]), 1e8);
+        assert_eq!(few, Distinct::exactly(2.0));
+        let small_table = distinct_values(&stats(-1.0, vec![]), 30_000.0);
+        assert_eq!(small_table, Distinct::exactly(30_000.0));
+    }
+
+    #[test]
+    fn skew_and_sparse_samples_widen_the_range() {
+        // Some values stand out, so any number of rare ones may be missing.
+        let skewed = distinct_values(&stats(45_000.0, vec![0.04]), 2e6);
+        assert_eq!(skewed.high, 2e6);
+        // Each of these was seen about 30 times; few can be missing.
+        let known = distinct_values(&stats(1000.0, vec![0.002]), 1e6);
+        assert!(known.high < 40_000.0);
+        // Hardly any pairs in the sample: unique, or not quite.
+        let sparse = distinct_values(&stats(-1.0, vec![]), 2e8);
+        assert!(sparse.low < 1e8 && sparse.high == 2e8);
+    }
+
+    #[test]
+    fn columns_combine_between_the_most_varied_and_the_product() {
+        let (a, b) = (stats(2.0, vec![0.5, 0.5]), stats(3.0, vec![0.4, 0.3, 0.3]));
+        let keys = distinct_keys(&[Some(&a), Some(&b)], 1000.0, 1000.0);
+        assert_eq!((keys.low, keys.typical, keys.high), (3.0, 6.0, 6.0));
+    }
+
+    #[test]
+    fn confidence_follows_the_range() {
+        assert_eq!(range_confidence(95, 100, 105), None);
+        assert_eq!(range_confidence(100, 100, 140), Some(Confidence::Medium));
+        assert_eq!(range_confidence(100, 100, 280), Some(Confidence::Low));
     }
 }

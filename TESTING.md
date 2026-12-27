@@ -1,5 +1,16 @@
 # Testing
 
+## Everything, on every PostgreSQL version
+
+Needs only Podman:
+
+```bash
+./test_all_versions.sh                 # 2 million rows, versions 15 to 19
+./test_all_versions.sh 200000000 18    # 200 million rows on version 18, up to 60 GB
+```
+
+GitHub runs the same tests on every push.
+
 ## Unit tests
 
 No database needed:
@@ -30,11 +41,15 @@ for the host (`localhost`) and port (`5432`), the default is `dev_test`.
 | `tests/physical_validation_integration.rs` | One table from creation to column, index and view |
 | `tests/feature_coverage_integration.rs` | Every feature once |
 | `tests/basic_integration_tests.rs` | Errors and response time |
+| `tests/commands_integration.rs` | Every command of the real program, as text and JSON |
 | `tests/cli_help_options_integration.rs` | Command-line options |
 
-Two tests run only on request:
+Three tests run only on request:
 
 ```bash
+# Every estimate against real sizes; PGSE_SCALE_ROWS sets the rows (default 2 million)
+cargo test --release --test scale_integration -- --ignored --nocapture
+
 # About 1 GB of data
 cargo test --test large_physical_validation_integration -- --ignored --nocapture
 

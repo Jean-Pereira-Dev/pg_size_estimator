@@ -14,7 +14,9 @@
 ### Added
 - TLS: `--sslmode` and `--sslrootcert`.
 - Release files are signed by GitHub; check them with `gh attestation verify`.
-- `--exact-count`, and the peak size while backfilling a new column.
+- `--exact-count` counts rows and repeated index keys instead of using statistics.
+- Index estimates show a size range when the statistics are not precise enough.
+- The peak size while backfilling a new column.
 - Partitions at every level.
 
 ### Fixed
@@ -23,6 +25,9 @@
 - `--dsn` required `-d`, and ignored `--schema`.
 - A table called `version` could not be used.
 - `validate --output json` printed text before the JSON.
+- Rows were sampled from the start of the table only, so an index was up to 40% off when
+  newer rows are wider.
+- Confidence was high for indexes on skewed values, where statistics can be far off.
 - Control characters in names and messages from the server reached the terminal.
 - Releases had no `.sha256` files.
 

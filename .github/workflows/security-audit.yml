@@ -91,6 +91,9 @@ jobs:
     - name: Run heavy physical validation test
       run: cargo test --locked --test large_physical_validation_integration -- --ignored --nocapture
       
+    - name: Compare every estimate with real sizes on 2 million rows
+      run: cargo test --locked --release --test scale_integration -- --ignored --nocapture
+
     - name: Notify on failure
       if: failure()
       run: |

@@ -25,12 +25,16 @@ pub struct Column {
 }
 
 /// Per-column planner statistics (`pg_stats`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ColumnStats {
     pub avg_width: i32,
     pub null_frac: f64,
     /// As stored by PostgreSQL: negative values are a fraction of the rows.
     pub n_distinct: f64,
+    /// Share of all rows held by each of the most common values.
+    pub common: Vec<f64>,
+    /// Rows ANALYZE reads to compute these statistics.
+    pub sampled_rows: f64,
 }
 
 /// A table or partition that holds rows itself.
