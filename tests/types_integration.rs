@@ -719,3 +719,71 @@ async fn gin_and_brin_indexes() -> Result<(), Box<dyn Error>> {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
+
+/// Every value has different keys, so a missing or extra kind of key shows in the size.
+#[tokio::test]
+async fn gin_finds_every_kind_of_jsonb_key() -> Result<(), Box<dyn Error>> {
+    let exact = EstimationController::new(common::connect_required().await?).with_exact_count(true);
+    let client = exact.db_service().client();
+    for (name, value) in [
+        ("a string", "to_jsonb('text ' || i)"),
+        ("a number", "to_jsonb(i)"),
+        (
+            "an array of strings",
+            "jsonb_build_array('a' || i, 'b' || i)",
+        ),
+        (
+            "nested arrays",
+            "jsonb_build_array(jsonb_build_array('a' || i), i)",
+        ),
+        (
+            "different object keys",
+            "jsonb_build_object('key ' || i, true)",
+        ),
+        (
+            "nested objects",
+            "jsonb_build_object('a', jsonb_build_object('b' || i, 'c' || i))",
+        ),
+        (
+            "long text",
+            "jsonb_build_object('a', repeat(md5(i::text), 6))",
+        ),
+        (
+            "empty objects and nulls",
+            "CASE i % 3 WHEN 0 THEN '{}' WHEN 1 THEN 'null' END::jsonb",
+        ),
+    ] {
+        client
+            .batch_execute(&format!(
+                "DROP TABLE IF EXISTS keys;
+                 CREATE TEMP TABLE keys AS
+                 SELECT {value} AS data FROM generate_series(1, 30000) i;
+                 ANALYZE keys;"
+            ))
+            .await?;
+        let options = IndexOptions {
+            method: IndexMethod::Gin,
+            ..Default::default()
+        };
+        let estimate = exact
+            .estimate_index("keys", &["data".into()], &options)
+            .await?;
+        client
+            .batch_execute("CREATE INDEX keys_gin ON keys USING gin (data)")
+            .await?;
+        let actual: i64 = client
+            .query_one("SELECT pg_relation_size('keys_gin')", &[])
+            .await?
+            .try_get(0)?;
+        let error = estimate.estimated_size_bytes as f64 / actual as f64 - 1.0;
+        println!(
+            "{name}: {} of {actual}, {:+.1}%",
+            estimate.estimated_size_bytes,
+            error * 100.0
+        );
+        // The smallest indexes have five pages, where one page is 20%.
+        let pages = (estimate.estimated_size_bytes as i64 - actual).abs() / 8192;
+        assert!(error.abs() < 0.1 || pages <= 1, "{name}: {error}");
+    }
+    Ok(())
+}

@@ -1070,7 +1070,10 @@ fn distinct_values(stats: &ColumnStats, count: f64) -> Distinct {
         return Distinct::exactly(n); // every row was read, or every value is listed
     }
     let sampled = stats.sampled_rows * (1.0 - stats.null_frac);
-    let error = 2.0 / (sampled * sampled / (2.0 * n)).sqrt();
+    let pairs = sampled * sampled / (2.0 * n);
+    let error = 2.0 / pairs.sqrt();
+    // By chance, a sample can hold far fewer pairs than expected, or even none.
+    let most_pairs = pairs + 2.0 * (pairs + 1.0).sqrt() + 2.0;
     // With fewer rows in the sample than values, most values were seen once at most. A
     // few pairs then fit both evenly repeated values and a mix of repeated and unique ones.
     let high = if !stats.common.is_empty() || n > sampled {
@@ -1093,7 +1096,7 @@ fn distinct_values(stats: &ColumnStats, count: f64) -> Distinct {
     let unread = 1.0 - stats.sampled_rows / count;
     let typical = n + (corrected - n).max(0.0) * unread;
     Distinct {
-        low: n / (1.0 + error),
+        low: (n * pairs / most_pairs).max(1.0),
         typical,
         high: high.min(filled).max(typical),
     }
@@ -1400,6 +1403,18 @@ mod tests {
             typmod: -1,
             btree_dedup: Some(true),
         }
+    }
+
+    #[test]
+    fn a_sample_without_repeats_may_be_bad_luck() {
+        // 20 million rows with 2 million values: 3000 rows hold two pairs on average, but
+        // sometimes none.
+        let sample = SampledValues {
+            rows: 3000.0,
+            distinct: 3000.0,
+            once: 3000.0,
+        };
+        assert!(sampled_keys(&sample, 20_000_000.0).low < 2_000_000.0);
     }
 
     #[test]

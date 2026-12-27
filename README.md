@@ -278,6 +278,8 @@ rejects any write.
   other than those listed under [`index`](#index-how-big-will-a-new-index-be).
 - The size of a GIN index also depends on `maintenance_work_mem` and on parallel
   workers. The estimate assumes the settings of your session.
+- `--exact-count` is slow for GIN indexes on jsonb: about half a minute per million rows
+  in our tests, and more for large documents.
 - Estimates describe a freshly built object. Tables and indexes grow beyond that
   with updates and deletes (bloat).
 - Compression of large values (TOAST) is not modelled, so long text and JSON may

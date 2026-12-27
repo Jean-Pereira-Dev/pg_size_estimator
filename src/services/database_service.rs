@@ -40,35 +40,30 @@ impl GinEntries {
         match self {
             GinEntries::Array => "select distinct u.k from unnest(d.v) u(k)",
             GinEntries::TextSearch => "select u.k from unnest(tsvector_to_array(d.v)) u(k)",
-            // Object keys and array strings share a kind. Long values are hashed.
+            // Object keys and array strings share a kind. Long values are hashed. The
+            // array around the value makes a single value an element, as in the index.
             GinEntries::Json => {
-                "with recursive w(v, in_array) as (
-                     select d.v, false
-                     union all
-                     select x.v, x.in_array from w cross join lateral (
-                         select value, false from jsonb_each(
-                             case jsonb_typeof(w.v) when 'object' then w.v end)
-                         union all
-                         select value, true from jsonb_array_elements(
-                             case jsonb_typeof(w.v) when 'array' then w.v end)
-                     ) x(v, in_array)
-                 )
-                 select distinct case when octet_length(t) > 125 then left(md5(t), 9) else kind || t end
+                "select distinct case when octet_length(t) > 125 then left(md5(t), 9) else t end
+                        collate \"C\"
                  from (
-                     select 'k' as kind, o.key as t from w cross join lateral jsonb_object_keys(
-                         case jsonb_typeof(w.v) when 'object' then w.v end) o(key)
-                     union all
-                     select case jsonb_typeof(v)
-                                when 'string' then case when in_array then 'k' else 's' end
-                                when 'number' then 'n'
-                                when 'boolean' then 'b'
-                                else '0' end,
-                            case jsonb_typeof(v)
-                                when 'number' then trim_scale((v #>> '{}')::numeric)::text
-                                when 'boolean' then left(v #>> '{}', 1)
-                                else coalesce(v #>> '{}', '') end
-                     from w where jsonb_typeof(v) not in ('object', 'array')
-                 ) e"
+                     select case jsonb_typeof(x.v)
+                                when 'string' then x.kind || (x.v #>> '{}')
+                                when 'number' then 'n' || trim_scale((x.v #>> '{}')::numeric)
+                                when 'boolean' then 'b' || left(x.v #>> '{}', 1)
+                                else case when d.v is null then 'missing' else '0' end end
+                     from jsonb_path_query(jsonb_build_array(d.v), 'strict $.**') n(v)
+                     cross join lateral (
+                         select 's', value from jsonb_each(
+                             case jsonb_typeof(n.v) when 'object' then n.v end)
+                         union all
+                         select 'k', value from jsonb_array_elements(
+                             case jsonb_typeof(n.v) when 'array' then n.v end)
+                         union all
+                         select 'k', to_jsonb(key) from jsonb_object_keys(
+                             case jsonb_typeof(n.v) when 'object' then n.v end) o(key)
+                     ) x(kind, v)
+                     where jsonb_typeof(x.v) not in ('object', 'array')
+                 ) e(t)"
             }
             GinEntries::JsonPaths => {
                 "with recursive w(v, path) as (
@@ -100,9 +95,11 @@ pub struct GinSample {
 pub const NO_FILTER: &str = "true";
 /// Pages read to find the share of rows that meet a condition.
 const CONDITION_PAGES: f64 = 5000.0;
-/// Pages read to see how columns depend on each other, with about one row from each:
-/// neighbouring rows are often alike.
-const COMBINATION_PAGES: f64 = 3000.0;
+/// Pages read to see how often values repeat, with about one row from each: neighbouring
+/// rows are often alike. ANALYZE reads as many by default.
+const COMBINATION_PAGES: f64 = 30_000.0;
+/// Pages read to see which keys a GIN index holds.
+const GIN_PAGES: f64 = 3000.0;
 
 /// How a B-tree stores a `name`.
 const CSTRING: Attr = Attr { len: -2, align: 1 };
@@ -702,7 +699,7 @@ impl DatabaseService {
         }
         // `rows` counts the rows that meet the condition; if they are few, read more pages.
         let per_page = rows / storage.pages as f64;
-        let pages = COMBINATION_PAGES * (1.0 / per_page).clamp(1.0, 5.0);
+        let pages = COMBINATION_PAGES * (1.0 / per_page).clamp(1.0, 2.0);
         let percent = (100.0 * pages / storage.pages as f64).min(100.0);
         let keep = (COMBINATION_PAGES / (rows * percent / 100.0)).min(1.0);
         let names =
@@ -786,7 +783,7 @@ impl DatabaseService {
         filter: &str,
         all_rows: bool,
     ) -> Result<GinSample, AppError> {
-        let percent = (100.0 * COMBINATION_PAGES / storage.pages.max(1) as f64).min(100.0);
+        let percent = (100.0 * GIN_PAGES / storage.pages.max(1) as f64).min(100.0);
         let (sample, limit) = if all_rows {
             (String::new(), String::new())
         } else {
