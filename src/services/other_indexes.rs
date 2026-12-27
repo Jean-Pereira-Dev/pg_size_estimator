@@ -10,9 +10,10 @@ const TUPLE_HEADER: f64 = 8.0;
 const USABLE: f64 = 8160.0;
 /// Larger entries move their row pointers to a separate posting tree.
 const GIN_MAX_ITEM: f64 = 2712.0;
-/// Row pointers are compressed in segments of about 256 bytes with 8 bytes of header.
-const SEGMENT_OVERHEAD: f64 = 1.0 + 8.0 / 250.0;
-const POSTING_PAGE: f64 = 8100.0;
+/// Row pointers are compressed in segments of about 256 bytes. The header of a segment
+/// takes 8 bytes, but holds its first pointer; PostgreSQL 19 wrote 1.65% extra.
+const SEGMENT_OVERHEAD: f64 = 1.0165;
+const POSTING_PAGE: f64 = 8152.0;
 /// Keys arrive in order, and every full page splits in the middle.
 pub const GIN_FILL_SORTED: f64 = 0.5;
 /// Fill once keys arrive in several rounds, because they do not fit in memory.
@@ -32,22 +33,45 @@ pub struct GinKeys {
     pub keys: f64,
     /// Average stored size of a key.
     pub size: f64,
+    /// Table pages that hold the key.
+    pub pages: f64,
     /// Table pages from the first row with the key to the last.
     pub span: f64,
 }
 
-/// Bytes of one compressed row pointer: seven bits per byte of the distance to the
-/// previous one. `per_page` is the number of pointers to one table page.
-fn pointer_bytes(per_page: f64) -> f64 {
-    if per_page <= 0.0 {
-        return 0.0;
+impl GinKeys {
+    /// Keys whose rows lie at random between the first and the last one.
+    pub fn scattered(rows: f64, keys: f64, size: f64, span: f64) -> Self {
+        let span = span.max(1.0);
+        Self {
+            rows,
+            keys,
+            size,
+            pages: span * -(-rows / span).exp_m1(),
+            span,
+        }
     }
-    let empty = (-per_page).exp(); // share of table pages without the key
-    let same_page = 1.0 - (1.0 - empty) / per_page;
-    // A page is 2048 steps: 2 bytes reach 7 pages, 3 bytes 1023, 4 bytes 131071.
-    let beyond = |pages: i32| empty.powi(pages);
-    let next_page = 2.0 + beyond(7) + beyond(1023) + beyond(131_071);
-    same_page + (1.0 - same_page) * next_page
+
+    /// Bytes of the compressed row pointers after the first: seven bits per byte of the
+    /// distance to the previous one.
+    fn pointer_bytes(&self) -> f64 {
+        let pages = self.pages.clamp(1.0, self.rows.max(1.0));
+        let same_page = self.rows - pages;
+        let span = self.span.max(pages);
+        let next_page_empty = (1.0 - (pages - 1.0) / span).clamp(0.0, 1.0);
+        // Rows at random share some pages. If they share fewer, their distances are even.
+        let random_pages = span * -(-self.rows / span).exp_m1();
+        let most_pages = self.rows.min(span);
+        let evenness =
+            ((pages - random_pages) / (most_pages - random_pages).max(1e-9)).clamp(0.0, 1.0);
+        let beyond = |distance: i32| {
+            let even = f64::from(u8::from(span / pages > f64::from(distance)));
+            evenness * even + (1.0 - evenness) * next_page_empty.powi(distance)
+        };
+        // A page is 2048 steps: 2 bytes reach 8 pages, 3 bytes 1024, 4 bytes 131072.
+        let other_page = 2.0 + beyond(8) + beyond(1024) + beyond(131_072);
+        same_page + (pages - 1.0) * other_page
+    }
 }
 
 /// Size of a GIN index.
@@ -57,18 +81,13 @@ pub fn gin_bytes(groups: &[GinKeys], fill: f64) -> u64 {
     let mut separators = 0.0;
     let mut keys = 0.0;
     for g in groups {
-        let gaps = (g.rows - 1.0).max(0.0);
-        let pointers = if g.span <= 1.0 {
-            1.0
-        } else {
-            pointer_bytes(gaps / g.span)
-        };
+        let pointers = g.pointer_bytes();
         let key = align(TUPLE_HEADER + g.size, 2.0);
-        let list = align(8.0 + gaps * pointers, 2.0);
+        let list = align(8.0 + pointers, 2.0);
         let mut entry = align(key + list, 8.0);
         if entry > GIN_MAX_ITEM {
             entry = align(key, 8.0);
-            let leaves = (g.rows * pointers * SEGMENT_OVERHEAD / POSTING_PAGE).ceil();
+            let leaves = (pointers * SEGMENT_OVERHEAD / POSTING_PAGE).ceil();
             let root = if leaves > 1.0 { 1.0 } else { 0.0 };
             posting_pages += g.keys * (leaves + root);
         }
@@ -113,12 +132,7 @@ mod tests {
     fn gin_matches_a_known_index() {
         // An int array of 200,000 rows on 7744 pages: one of 50 values, one of 5000
         // and one unique value. PostgreSQL 18 wrote 1594 pages.
-        let group = |rows, keys| GinKeys {
-            rows,
-            keys,
-            size: 4.0,
-            span: 7744.0,
-        };
+        let group = |rows, keys| GinKeys::scattered(rows, keys, 4.0, 7744.0);
         let groups = [
             group(4000.0, 50.0),
             group(40.0, 5000.0),
@@ -131,22 +145,55 @@ mod tests {
     #[test]
     fn neighbouring_rows_take_less_space() {
         let size = |span| {
-            let keys = GinKeys {
-                rows: 40.0,
-                keys: 100_000.0,
-                size: 8.0,
-                span,
-            };
+            let keys = GinKeys::scattered(40.0, 100_000.0, 8.0, span);
             gin_bytes(&[keys], GIN_FILL_SORTED)
         };
         assert!(size(1.0) < size(100_000.0) * 2 / 3);
     }
 
     #[test]
-    fn row_pointers_shrink_when_they_are_close_together() {
-        assert!(pointer_bytes(50.0) < 1.1);
-        assert!(pointer_bytes(0.01) > 2.5);
-        assert_eq!(pointer_bytes(0.0), 0.0);
+    fn evenly_spaced_rows_need_two_bytes() {
+        // Taken from a real index: 50 lists of 1400 rows, just too long to stay inline.
+        let keys = GinKeys {
+            rows: 1400.0,
+            keys: 50.0,
+            size: 4.0,
+            pages: 1400.0,
+            span: 3887.0,
+        };
+        assert!((2798.0..2900.0).contains(&keys.pointer_bytes()));
+        assert_eq!(gin_bytes(&[keys], GIN_FILL_SORTED) / PAGE, 52);
+    }
+
+    #[test]
+    fn posting_pages_match_real_indexes() {
+        // 50 keys, evenly spaced or at random; pages written by PostgreSQL 19.
+        for (rows, pages, span, written) in [
+            (2000.0, 2000.0, 4194.0, 52),
+            (3900.0, 3900.0, 8130.0, 52),
+            (4000.0, 4000.0, 8354.0, 52),
+            (4200.0, 4200.0, 8770.0, 152),
+            (6000.0, 6000.0, 12514.0, 152),
+            (3000.0, 2361.0, 6274.0, 52),
+            (4000.0, 3149.0, 8354.0, 52),
+            (5000.0, 3936.0, 10434.0, 152),
+        ] {
+            let keys = GinKeys {
+                rows,
+                keys: 50.0,
+                size: 4.0,
+                pages,
+                span,
+            };
+            let size = gin_bytes(&[keys], GIN_FILL_SORTED) / PAGE;
+            assert_eq!(size, written, "{rows} rows on {pages} pages");
+        }
+    }
+
+    #[test]
+    fn a_single_row_needs_no_further_pointer() {
+        let keys = GinKeys::scattered(1.0, 1.0, 4.0, 1000.0);
+        assert!(keys.pointer_bytes() < 0.01);
     }
 
     #[test]

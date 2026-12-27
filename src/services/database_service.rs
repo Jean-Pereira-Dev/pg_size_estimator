@@ -801,10 +801,14 @@ impl DatabaseService {
                  from only {} {sample} where {filter} {limit}
              )
              select (select count(*) from d)::float8, n::float8, count(*)::float8,
-                    avg(size)::float8, avg(span)::float8
-             from (select count(*) as n, max(pg_column_size(row(e.k)) - 24) as size,
-                          max(d.page) - min(d.page) + 1 as span
-                   from d left join lateral ({}) e(k) on true group by e.k) g
+                    avg(size)::float8, avg(span)::float8, avg(pages)::float8
+             from (select sum(n) as n, max(size) as size, count(*) as pages,
+                          max(page) - min(page) + 1 as span
+                   from (select e.k, d.page, count(*) as n,
+                                max(pg_column_size(row(e.k)) - 24) as size
+                         from d left join lateral ({}) e(k) on true
+                         group by e.k, d.page) p
+                   group by k) g
              group by n, ceil(size / 8.0), floor(ln(span))", // entries are padded to 8 bytes
             column.sql,
             storage.sql_name,
@@ -820,6 +824,7 @@ impl DatabaseService {
                     keys: r.get(2),
                     size: r.get(3),
                     span: r.get(4),
+                    pages: r.get(5),
                 })
                 .collect(),
         })

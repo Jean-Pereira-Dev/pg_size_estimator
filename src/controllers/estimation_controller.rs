@@ -1158,9 +1158,9 @@ fn gin_groups(sample: &GinSample, rows: f64, table_pages: f64) -> [Vec<GinKeys>;
     let mut result = [-2.0, 0.0, 2.0].map(|deviations: f64| {
         common
             .iter()
-            .map(|g| GinKeys {
-                rows: ((g.rows + deviations * g.rows.sqrt()) * scale).min(rows),
-                ..*g
+            .map(|g| {
+                let found = (g.rows + deviations * g.rows.sqrt()) * scale;
+                GinKeys::scattered(found.min(rows), g.keys, g.size, g.span)
             })
             .collect::<Vec<_>>()
     });
@@ -1177,12 +1177,12 @@ fn gin_groups(sample: &GinSample, rows: f64, table_pages: f64) -> [Vec<GinKeys>;
             .iter_mut()
             .zip([distinct.low, distinct.typical, distinct.high])
         {
-            groups.push(GinKeys {
-                rows: entries / keys,
+            groups.push(GinKeys::scattered(
+                entries / keys,
                 keys,
-                size: bytes / seen.rows,
-                span: table_pages,
-            });
+                bytes / seen.rows,
+                table_pages,
+            ));
         }
     }
     result
