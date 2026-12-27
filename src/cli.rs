@@ -124,7 +124,8 @@ pub enum Command {
     Index {
         /// Table name (schema-qualified allowed)
         table: String,
-        /// Comma-separated columns, e.g. "customer_id,created_at"
+        /// Comma-separated columns, e.g. "customer_id,created_at". Also lower(x), upper(x),
+        /// date(x) and data->>'key'
         columns: String,
         /// Estimate a UNIQUE index or primary key
         #[arg(long)]
@@ -132,6 +133,9 @@ pub enum Command {
         /// Comma-separated columns of an INCLUDE clause
         #[arg(long, default_value = "", hide_default_value = true)]
         include: String,
+        /// Condition of a partial index: comparisons joined by AND, e.g. "status = 'open'"
+        #[arg(long = "where", value_name = "CONDITION")]
+        condition: Option<String>,
     },
     /// Show the size of a view or materialized view
     View {
@@ -178,27 +182,9 @@ pub enum Command {
     Version,
 }
 
-/// Split a column list at commas, except inside double quotes.
-pub fn split_columns(list: &str) -> Vec<String> {
-    let mut quoted = false;
-    list.split(|c| {
-        quoted ^= c == '"';
-        c == ',' && !quoted
-    })
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty())
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn column_lists_respect_quotes() {
-        assert_eq!(split_columns("a, b"), ["a", "b"]);
-        assert_eq!(split_columns("\"a,b\",c"), ["\"a,b\"", "c"]);
-    }
 
     #[test]
     fn a_table_may_be_called_version() {

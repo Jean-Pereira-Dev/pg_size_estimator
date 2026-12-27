@@ -5,6 +5,7 @@ mod common;
 
 use pg_size_estimator::controllers::estimation_controller::{EstimationController, IndexOptions};
 use pg_size_estimator::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
+use pg_size_estimator::services::index_sql::split_list;
 use std::error::Error;
 
 const MB: f64 = 1_048_576.0;
@@ -398,27 +399,51 @@ async fn every_type_as_column_and_index() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Columns, INCLUDE columns, UNIQUE.
-const INDEXES: &[(&str, &str, bool)] = &[
-    ("customer, created", "", false),
-    ("status, customer", "", false),
-    ("city, country", "", false),
-    ("active, big", "", false),
-    ("small, big, active, note", "", false),
-    ("note, small", "", false),
-    ("price, customer", "", false),
-    ("country, city, status, active, small", "", false),
-    ("maybe, customer", "", false),
-    ("maybe, maybe_text", "", false),
-    ("a1, a2, a3, a4, a5, a6, a7, a8, maybe", "", false),
-    ("code, tags", "", false),
-    ("customer", "price, created", false),
-    ("status", "note", false),
-    ("created", "doc", false),
-    ("big", "", true),
-    ("customer, big", "", true),
-    ("big", "note, price", true),
-    ("maybe_unique", "", true),
+/// Keys, INCLUDE columns, UNIQUE, condition.
+const INDEXES: &[(&str, &str, bool, &str)] = &[
+    ("customer, created", "", false, ""),
+    ("status, customer", "", false, ""),
+    ("city, country", "", false, ""),
+    ("active, big", "", false, ""),
+    ("small, big, active, note", "", false, ""),
+    ("note, small", "", false, ""),
+    ("price, customer", "", false, ""),
+    ("country, city, status, active, small", "", false, ""),
+    ("maybe, customer", "", false, ""),
+    ("maybe, maybe_text", "", false, ""),
+    ("a1, a2, a3, a4, a5, a6, a7, a8, maybe", "", false, ""),
+    ("code, tags", "", false, ""),
+    ("customer", "price, created", false, ""),
+    ("status", "note", false, ""),
+    ("created", "doc", false, ""),
+    ("big", "", true, ""),
+    ("customer, big", "", true, ""),
+    ("big", "note, price", true, ""),
+    ("maybe_unique", "", true, ""),
+    ("created", "", false, "status = 'new'"),
+    ("customer", "", false, "status = 'new'"),
+    ("big", "", false, "maybe IS NOT NULL"),
+    ("maybe", "", false, "maybe IS NOT NULL"),
+    ("customer, status", "", false, "active AND price > 1000"),
+    ("big", "", false, "big > 199000"),
+    (
+        "status",
+        "",
+        false,
+        "status IN ('new', 'paid') AND NOT active",
+    ),
+    ("big", "", true, "active"),
+    ("created", "note", false, "status = 'returned'"),
+    ("big", "", false, "status = 'no such status'"),
+    ("lower(note)", "", false, ""),
+    ("upper(city)", "", false, ""),
+    ("lower(note), big", "", false, ""),
+    ("(data->>'city')", "", false, ""),
+    ("(data->>'n')", "", false, ""),
+    ("(data->'tags'->>0), customer", "", false, ""),
+    ("date(day)", "", false, ""),
+    ("(data->'tags')", "", false, ""),
+    ("lower(city)", "", false, "data->>'city' <> 'city 1'"),
 ];
 
 #[tokio::test]
@@ -444,6 +469,9 @@ async fn complex_indexes() -> Result<(), Box<dyn Error>> {
                     CASE WHEN i % 20 = 0 THEN i END AS maybe_unique,
                     md5((i % 5000)::text)::uuid AS code, ARRAY['a', 'b' || i % 9] AS tags,
                     json_build_object('n', i) AS doc,
+                    jsonb_build_object('city', 'city ' || i % 500, 'n', i,
+                                       'tags', jsonb_build_array('t' || i % 30, 'x')) AS data,
+                    timestamp '2020-01-01' + i * interval '1 hour' AS day,
                     i % 2 AS a1, i % 2 AS a2, i % 2 AS a3, i % 2 AS a4,
                     i % 2 AS a5, i % 2 AS a6, i % 2 AS a7, i % 2 AS a8
              FROM generate_series(1, 200000) i;
@@ -461,24 +489,19 @@ async fn complex_indexes() -> Result<(), Box<dyn Error>> {
         .await?;
     client.batch_execute("VACUUM ANALYZE").await?;
 
-    let split = |list: &str| -> Vec<String> {
-        list.split(',')
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .collect()
-    };
     let mut failures = Vec::new();
     for table in ["plain", "parts", "view"] {
-        for &(columns, include, unique) in INDEXES {
+        for &(columns, include, unique, condition) in INDEXES {
             // A unique index on a partitioned table must contain the partition key.
             if table == "parts" && unique && !columns.contains("big") {
                 continue;
             }
             let options = IndexOptions {
                 unique,
-                include: split(include),
+                include: split_list(include),
+                condition: (!condition.is_empty()).then(|| condition.to_string()),
             };
-            let columns_list = split(columns);
+            let columns_list = split_list(columns);
             let estimate = normal.estimate_index(table, &columns_list, &options).await;
             let counted = exact.estimate_index(table, &columns_list, &options).await;
 
@@ -486,6 +509,9 @@ async fn complex_indexes() -> Result<(), Box<dyn Error>> {
             let mut clause = format!("({columns})");
             if !include.is_empty() {
                 clause += &format!(" INCLUDE ({include})");
+            }
+            if !condition.is_empty() {
+                clause += &format!(" WHERE {condition}");
             }
             client
                 .batch_execute(&format!("CREATE {kind}INDEX i ON {table} {clause}"))
@@ -526,5 +552,57 @@ async fn complex_indexes() -> Result<(), Box<dyn Error>> {
         .batch_execute("DROP SCHEMA est_complex CASCADE")
         .await?;
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn keys_and_conditions_cannot_smuggle_sql() -> Result<(), Box<dyn Error>> {
+    let c = EstimationController::new(common::connect_required().await?);
+    c.db_service()
+        .client()
+        .batch_execute("CREATE TEMP TABLE safe AS SELECT i, 'x' || i AS note, now() AS at FROM generate_series(1, 100) i")
+        .await?;
+    for key in [
+        "i); drop table safe; --",
+        "pg_sleep(1)",
+        "lower(pg_sleep(1))",
+        "lower(missing)",
+        "lower(i)",
+        "date(at)",
+        "i->>'a'",
+    ] {
+        assert!(
+            c.estimate_create_index("safe", &[key.into()])
+                .await
+                .is_err(),
+            "{key}"
+        );
+    }
+    for condition in [
+        "i = 1 or 1 = 1",
+        "i = (select 1)",
+        "i = 1; drop table safe",
+        "missing = 1",
+        "i = 'not a number'",
+        "i",
+    ] {
+        let options = IndexOptions {
+            condition: Some(condition.into()),
+            ..Default::default()
+        };
+        assert!(
+            c.estimate_index("safe", &["i".into()], &options)
+                .await
+                .is_err(),
+            "{condition}"
+        );
+    }
+    // Quoted text stays text.
+    let options = IndexOptions {
+        condition: Some("note = 'x''; drop table safe; --'".into()),
+        ..Default::default()
+    };
+    let nothing = c.estimate_index("safe", &["i".into()], &options).await?;
+    assert_eq!(nothing.estimated_size_bytes, 8192);
     Ok(())
 }

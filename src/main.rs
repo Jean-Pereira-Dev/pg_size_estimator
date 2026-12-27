@@ -5,11 +5,12 @@
 mod cli;
 
 use clap::Parser;
-use cli::{split_columns, Cli, Command, Output};
+use cli::{Cli, Command, Output};
 use pg_size_estimator::config::database::DatabaseConfig;
 use pg_size_estimator::controllers::estimation_controller::{EstimationController, IndexOptions};
 use pg_size_estimator::models::estimation::NewColumnAssumption;
 use pg_size_estimator::services::database_service::DatabaseService;
+use pg_size_estimator::services::index_sql::split_list;
 use pg_size_estimator::services::physical_validator::{PhysicalValidator, ValidationScope};
 use pg_size_estimator::utils::error::AppError;
 use pg_size_estimator::utils::format::printable;
@@ -64,13 +65,15 @@ async fn run(cli: Cli) -> Result<ExitCode, AppError> {
             columns,
             unique,
             include,
+            condition,
         } => {
             let options = IndexOptions {
                 unique,
-                include: split_columns(&include),
+                include: split_list(&include),
+                condition,
             };
             controller
-                .estimate_index(&table, &split_columns(&columns), &options)
+                .estimate_index(&table, &split_list(&columns), &options)
                 .await?
         }
         Command::View { name, materialized } => {

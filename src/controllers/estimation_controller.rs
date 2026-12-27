@@ -3,8 +3,9 @@
 use crate::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
 use crate::models::relation::{Column, ColumnStats, Relation, Storage, TypeInfo};
 use crate::services::database_service::{
-    DatabaseService, SampledValues, StatsMap, WidthSample, SAMPLED_PARTITIONS,
+    DatabaseService, SampledValues, StatsMap, WidthSample, NO_FILTER, SAMPLED_PARTITIONS,
 };
+use crate::services::index_sql::{self, Key};
 use crate::services::layout::{self, Attr, BtreeKeys, StoredRow, TupleSize, PAGE};
 use crate::utils::error::AppError;
 use serde_json::json;
@@ -20,6 +21,8 @@ pub struct IndexOptions {
     pub unique: bool,
     /// Columns stored in the index but not part of the key.
     pub include: Vec<String>,
+    /// The condition of a partial index, in the forms `index_sql` accepts.
+    pub condition: Option<String>,
 }
 
 /// Row counts, one per storage relation.
@@ -108,7 +111,7 @@ impl EstimationController {
         let rel = self.db.relation(name).await?;
         require_kind(&rel, "rpmt", "a table")?;
         let rows: Option<f64> = if self.exact_count {
-            Some(self.db.exact_counts(&rel).await?.values().sum())
+            Some(self.db.exact_counts(&rel, NO_FILTER).await?.values().sum())
         } else {
             rel.storage.iter().map(|s| s.rows).sum()
         };
@@ -256,7 +259,8 @@ impl EstimationController {
             .await
     }
 
-    /// Like `estimate_create_index`, for `UNIQUE` and `INCLUDE`.
+    /// Like `estimate_create_index`, for `UNIQUE`, `INCLUDE`, conditions and simple
+    /// expressions such as `lower(name)` or `data->>'city'`.
     pub async fn estimate_index(
         &self,
         table: &str,
@@ -277,10 +281,20 @@ impl EstimationController {
         }
         let mut keys = Vec::new();
         for (i, name) in columns.iter().chain(&options.include).enumerate() {
-            let column = rel.column(name).ok_or_else(|| {
-                AppError::Validation(format!("column '{name}' not found in {}", rel.name))
-            })?;
             let included = i >= columns.len();
+            let expression;
+            let column = match rel.column(name) {
+                Some(column) => column,
+                None => {
+                    expression = self.key_expression(&rel, name).await?;
+                    &expression
+                }
+            };
+            if included && column.sql != index_sql::quote_ident(&column.name) {
+                return Err(AppError::Validation(
+                    "INCLUDE accepts columns only, no expressions".into(),
+                ));
+            }
             if !included && column.ty.btree_dedup.is_none() {
                 return Err(AppError::Validation(format!(
                     "type {} of column '{}' cannot be used in a B-tree index",
@@ -300,10 +314,20 @@ impl EstimationController {
             keys.push(key);
         }
         let keys: Vec<&Column> = keys.iter().collect();
+        let filter = match &options.condition {
+            Some(text) => self.condition(&rel, text).await?,
+            None => NO_FILTER.to_string(),
+        };
+        let partial = options.condition.is_some();
+        let no_stats = keys
+            .iter()
+            .any(|k| !rel.columns.iter().any(|c| c.name == k.stats_from));
 
         let mut basis = Basis::new();
         let stats = self.db.stats(&rel).await?;
-        let sample = self.widths(&rel, &keys, &stats, &mut basis).await?;
+        let sample = self
+            .filtered_widths(&rel, &keys, &stats, &filter, &mut basis)
+            .await?;
         let attrs: Vec<Attr> = keys.iter().map(|c| c.ty.attr).collect();
         // Inner pages hold the key columns only.
         let separator = tuple_size(
@@ -352,7 +376,7 @@ impl EstimationController {
         let (mut low, mut size, mut high) = (0, 0, 0);
         let total_rows;
         if self.exact_count && dedup {
-            let mut counts = self.db.key_counts(&rel, &keys).await?;
+            let mut counts = self.db.key_counts(&rel, &keys, &filter).await?;
             total_rows = counts
                 .values()
                 .map(|c| c.null_rows + c.groups.iter().map(|g| g.count * g.keys).sum::<f64>())
@@ -363,21 +387,38 @@ impl EstimationController {
             }
             (low, high) = (size, size);
             if total_rows == 0.0 {
-                basis.assume(Confidence::High, "the table is empty");
+                basis.assume(Confidence::High, "no rows to index");
             }
         } else {
             let heap_tuple = self.whole_row_size(&rel, &stats).await?;
-            let rows = self.rows(&rel, heap_tuple, &mut basis).await?;
-            total_rows = rows.total;
+            let rows = if self.exact_count {
+                self.exact_rows(&rel, &filter).await?
+            } else {
+                self.rows(&rel, heap_tuple, &mut basis).await?
+            };
+            let mut matching_rows = 0.0;
             let unique = self.db.unique_columns(&rel).await?;
             let mut guessed_distinct = false;
-            for (storage, count) in rel.storage.iter().zip(&rows.per_storage) {
+            for (storage, all_rows) in rel.storage.iter().zip(&rows.per_storage) {
+                let (share, share_error) = if self.exact_count || !partial {
+                    (1.0, 0.0)
+                } else if let Some(found) = self.db.share_of_rows(storage, &filter).await? {
+                    found
+                } else {
+                    basis.assume(
+                        Confidence::Low,
+                        "the rows cannot be read, so the condition is assumed to match all of them",
+                    );
+                    (1.0, 0.0)
+                };
+                let count = &(all_rows * share).round();
+                matching_rows += count;
                 let column_stats: Vec<Option<&ColumnStats>> = keys
                     .iter()
-                    .map(|c| stats.get(&(storage.oid, c.name.clone())))
+                    .map(|c| stats.get(&(storage.oid, c.stats_from.clone())))
                     .collect();
                 let null_share = match column_stats[..] {
-                    [Some(s)] => s.null_frac,
+                    [Some(s)] if !partial => s.null_frac,
                     _ => null_only,
                 };
                 let null_rows = (count * null_share).round();
@@ -391,16 +432,30 @@ impl EstimationController {
                         *oid == storage.oid
                             && names.iter().all(|n| keys.iter().any(|k| k.name == *n))
                     });
-                if !proven && *count > 0.0 {
+                // Statistics describe plain columns over all rows.
+                let sampled_only = (partial || no_stats) && dedup && !proven;
+                let found = if sampled_only {
+                    self.db
+                        .sample_combinations(storage, *count, &keys, &filter)
+                        .await?
+                        .and_then(|mut sets| sets.pop())
+                } else {
+                    None
+                };
+                if !proven && found.is_none() && *count > 0.0 {
                     guessed_distinct |= column_stats.iter().any(Option::is_none);
                 }
                 let distinct = if proven {
                     Distinct::exactly(key_rows)
+                } else if let Some(found) = found {
+                    sampled_keys(&found, key_rows)
                 } else {
                     let independent = distinct_keys(&column_stats, *count, key_rows);
                     let sample =
                         if dedup && keys.len() > 1 && rel.storage.len() <= SAMPLED_PARTITIONS {
-                            self.db.sample_combinations(storage, *count, &keys).await?
+                            self.db
+                                .sample_combinations(storage, *count, &keys, NO_FILTER)
+                                .await?
                         } else {
                             None
                         };
@@ -410,7 +465,9 @@ impl EstimationController {
                     }
                 };
                 let common: Vec<f64> = match column_stats[..] {
-                    [Some(s)] if !proven => s.common.iter().map(|f| f * count).collect(),
+                    [Some(s)] if !proven && !partial => {
+                        s.common.iter().map(|f| f * count).collect()
+                    }
                     _ => Vec::new(),
                 };
                 let bytes = |keys, spread| {
@@ -424,10 +481,13 @@ impl EstimationController {
                     let random = bytes(keys, layout::random_groups);
                     (even.min(random), even.max(random))
                 });
-                low += sizes.iter().map(|s| s.0).min().unwrap_or(typical);
+                let least = sizes.iter().map(|s| s.0).min().unwrap_or(typical);
+                let most = sizes.iter().map(|s| s.1).max().unwrap_or(typical);
+                low += (least as f64 * (1.0 - share_error).max(0.0)) as u64;
                 size += typical;
-                high += sizes.iter().map(|s| s.1).max().unwrap_or(typical);
+                high += (most as f64 * (1.0 + share_error)) as u64;
             }
+            total_rows = matching_rows;
             if dedup && guessed_distinct {
                 basis.assume(
                     Confidence::Low,
@@ -436,7 +496,11 @@ impl EstimationController {
             } else if let Some(confidence) = range_confidence(low, size, high) {
                 basis.assume(
                     confidence,
-                    "PostgreSQL's statistics cannot tell precisely how often values repeat (see the size range); --exact-count counts them, but reads the whole table",
+                    if partial {
+                        "the matching rows and how often their values repeat come from a sample (see the size range); --exact-count counts them, but reads the whole table"
+                    } else {
+                        "how often values repeat is not known precisely (see the size range); --exact-count counts it, but reads the whole table"
+                    },
                 );
             }
         }
@@ -451,7 +515,11 @@ impl EstimationController {
                     String::new()
                 } else {
                     format!(" include ({})", options.include.join(", "))
-                }
+                } + &options
+                    .condition
+                    .as_ref()
+                    .map(|c| format!(" where {c}"))
+                    .unwrap_or_default()
             ),
             estimated_size_bytes: size,
             confidence: basis.confidence,
@@ -472,6 +540,59 @@ impl EstimationController {
                 "btree_page_size": PAGE,
             }),
         })
+    }
+
+    /// A key that is not simply a column.
+    async fn key_expression(&self, rel: &Relation, text: &str) -> Result<Column, AppError> {
+        let missing =
+            |name: &str| AppError::Validation(format!("column '{name}' not found in {}", rel.name));
+        let key = index_sql::parse_key(text)
+            .map_err(|e| AppError::Validation(format!("cannot read the key '{text}': {e}")))?;
+        let (column, sql) = match key {
+            Key::Column(name) => return Err(missing(&name)),
+            Key::Expression { column, sql } => (column, sql),
+        };
+        let source = rel
+            .columns
+            .iter()
+            .find(|c| c.name == column)
+            .ok_or_else(|| missing(&column))?;
+        if sql.starts_with("pg_catalog.date(") && source.ty.name == "timestamp with time zone" {
+            return Err(AppError::Validation(format!(
+                "date({column}) depends on the time zone, so PostgreSQL cannot index it"
+            )));
+        }
+        let ty = self.db.expression_type(rel, &sql).await?;
+        Ok(Column {
+            name: text.to_string(),
+            // Changing the case hardly changes how often values repeat.
+            stats_from: if sql.starts_with("pg_catalog.lower(")
+                || sql.starts_with("pg_catalog.upper(")
+            {
+                source.name.clone()
+            } else {
+                text.to_string()
+            },
+            sql,
+            typmod: ty.typmod,
+            ty,
+            is_virtual: source.is_virtual,
+        })
+    }
+
+    async fn condition(&self, rel: &Relation, text: &str) -> Result<String, AppError> {
+        let condition = index_sql::parse_condition(text)
+            .map_err(|e| AppError::Validation(format!("cannot read the condition: {e}")))?;
+        for name in &condition.columns {
+            if !rel.columns.iter().any(|c| c.name == *name) {
+                return Err(AppError::Validation(format!(
+                    "column '{name}' not found in {}",
+                    rel.name
+                )));
+            }
+        }
+        self.db.check_condition(rel, &condition.sql).await?;
+        Ok(condition.sql)
     }
 
     pub async fn estimate_view(
@@ -626,23 +747,35 @@ impl EstimationController {
         ))
     }
 
+    /// Rows that meet a condition, counted.
+    async fn exact_rows(&self, rel: &Relation, filter: &str) -> Result<RowCounts, AppError> {
+        let counts = self.db.exact_counts(rel, filter).await?;
+        let per_storage: Vec<f64> = rel
+            .storage
+            .iter()
+            .map(|s| counts.get(&s.oid).copied().unwrap_or(0.0))
+            .collect();
+        let total = per_storage.iter().sum();
+        Ok(RowCounts { per_storage, total })
+    }
+
     async fn rows(
         &self,
         rel: &Relation,
         tuple: TupleSize,
         basis: &mut Basis,
     ) -> Result<RowCounts, AppError> {
-        let counts = if self.exact_count {
-            Some(self.db.exact_counts(rel).await?)
-        } else {
-            None
-        };
+        if self.exact_count {
+            let rows = self.exact_rows(rel, NO_FILTER).await?;
+            if rows.total == 0.0 {
+                basis.assume(Confidence::High, "the table is empty");
+            }
+            return Ok(rows);
+        }
         let mut per_storage = Vec::with_capacity(rel.storage.len());
         let mut never_analyzed = 0;
         for s in &rel.storage {
-            per_storage.push(if let Some(counts) = &counts {
-                counts.get(&s.oid).copied().unwrap_or(0.0)
-            } else if let Some(rows) = s.rows {
+            per_storage.push(if let Some(rows) = s.rows {
                 rows
             } else {
                 never_analyzed += 1;
@@ -672,9 +805,22 @@ impl EstimationController {
         stats: &StatsMap,
         basis: &mut Basis,
     ) -> Result<WidthSample, AppError> {
+        self.filtered_widths(rel, columns, stats, NO_FILTER, basis)
+            .await
+    }
+
+    async fn filtered_widths(
+        &self,
+        rel: &Relation,
+        columns: &[&Column],
+        stats: &StatsMap,
+        filter: &str,
+        basis: &mut Basis,
+    ) -> Result<WidthSample, AppError> {
+        let thorough = self.exact_count || filter != NO_FILTER;
         if let Some(sample) = self
             .db
-            .sample_widths(rel, columns, self.exact_count)
+            .sample_widths(rel, columns, thorough, filter)
             .await?
         {
             return Ok(sample);
@@ -820,6 +966,20 @@ fn haas_stokes(s: &SampledValues, rows: f64) -> f64 {
     n.clamp(s.distinct, rows.max(s.distinct))
 }
 
+/// Different keys when only a sample is available, as for a partial index.
+fn sampled_keys(sample: &SampledValues, key_rows: f64) -> Distinct {
+    let n = haas_stokes(sample, key_rows);
+    let stats = ColumnStats {
+        avg_width: 0,
+        null_frac: 0.0,
+        n_distinct: n,
+        // Whether some values are far more common is unknown, so allow for it.
+        common: vec![0.0],
+        sampled_rows: sample.rows,
+    };
+    distinct_values(&stats, key_rows)
+}
+
 /// Correct the number of keys for columns that depend on each other. `sample` holds
 /// each column and then all of them; since every estimate from it has the same bias,
 /// their ratio is more reliable than the numbers themselves.
@@ -843,12 +1003,12 @@ fn dependent_keys(keys: Distinct, sample: &[SampledValues], key_rows: f64) -> Di
     }
 }
 
-/// Confidence for an uncertain size, or `None` when the range is within 10%.
+/// Confidence for an uncertain size, or `None` when the range is within 5%.
 fn range_confidence(low: u64, size: u64, high: u64) -> Option<Confidence> {
     let (low, size, high) = (low.max(1) as f64, size.max(1) as f64, high as f64);
     let error = (high / size).max(size / low) - 1.0;
     match error {
-        e if e <= 0.1 => None,
+        e if e <= 0.05 => None,
         e if e <= 0.5 => Some(Confidence::Medium),
         _ => Some(Confidence::Low),
     }
@@ -1168,7 +1328,7 @@ mod tests {
 
     #[test]
     fn confidence_follows_the_range() {
-        assert_eq!(range_confidence(95, 100, 105), None);
+        assert_eq!(range_confidence(97, 100, 103), None);
         assert_eq!(range_confidence(100, 100, 140), Some(Confidence::Medium));
         assert_eq!(range_confidence(100, 100, 280), Some(Confidence::Low));
         assert_eq!(range_confidence(60, 100, 100), Some(Confidence::Low));

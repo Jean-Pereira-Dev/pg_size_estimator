@@ -2,6 +2,7 @@
 
 use crate::config::database::{DatabaseConfig, SslMode};
 use crate::models::relation::{Column, ColumnStats, Relation, Storage, TypeInfo};
+use crate::services::index_sql::quote_ident;
 use crate::services::layout::{Attr, KeyGroup, PAGE};
 use crate::services::tls;
 use crate::utils::error::{describe, AppError};
@@ -22,6 +23,10 @@ const SAMPLE_ROWS: u64 = 10_000;
 /// Largest partitions sampled; the others are assumed to look alike.
 pub const SAMPLED_PARTITIONS: usize = 5;
 
+/// The condition of an index on all rows.
+pub const NO_FILTER: &str = "true";
+/// Pages read to find the share of rows that meet a condition.
+const CONDITION_PAGES: f64 = 5000.0;
 /// Pages read to see how columns depend on each other, with about one row from each:
 /// neighbouring rows are often alike.
 const COMBINATION_PAGES: f64 = 3000.0;
@@ -289,8 +294,11 @@ impl DatabaseService {
             }
             let ty = types[&type_oid].clone();
             let typmod: i32 = r.get(2);
+            let name: String = r.get(0);
             columns.push(Column {
-                name: r.get(0),
+                sql: quote_ident(&name),
+                stats_from: name.clone(),
+                name,
                 typmod: if typmod == -1 { ty.typmod } else { typmod },
                 ty,
                 is_virtual: r.get(3),
@@ -447,14 +455,19 @@ impl DatabaseService {
         relation: &Relation,
         columns: &[&Column],
         thorough: bool,
+        filter: &str,
     ) -> Result<Option<WidthSample>, AppError> {
         let pages_wanted = SAMPLE_PAGES * if thorough { 10 } else { 1 };
         let sizes = columns
             .iter()
-            .map(|c| match quote_ident(&c.name) {
+            .map(|c| match &c.sql {
                 _ if c.is_virtual => "null::int4".into(),
                 name if c.ty.attr == CSTRING => format!("octet_length({name}::text) + 1"),
-                name => format!("pg_column_size({name})"),
+                name if *name == quote_ident(&c.name) => format!("pg_column_size({name})"),
+                // A computed value is not packed yet; a row packs it as an index does.
+                value => format!(
+                    "case when {value} is not null then pg_column_size(row({value})) - 24 end"
+                ),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -466,7 +479,7 @@ impl DatabaseService {
             let percent = (100.0 * pages_wanted as f64 / part.pages as f64).min(100.0);
             let from = format!("only {}", part.sql_name);
             match self
-                .sample(&sizes, &from, percent, part.pages, SAMPLE_ROWS)
+                .sample(&sizes, &from, percent, SAMPLE_ROWS, filter)
                 .await?
             {
                 Some(rows) => sample.extend(rows),
@@ -478,7 +491,7 @@ impl DatabaseService {
                         .min(100.0);
                     let wanted = SAMPLE_ROWS * SAMPLED_PARTITIONS as u64;
                     return Ok(self
-                        .sample(&sizes, &relation.sql_name, percent, pages, wanted)
+                        .sample(&sizes, &relation.sql_name, percent, wanted, filter)
                         .await?
                         .filter(|rows| !rows.is_empty()));
                 }
@@ -494,15 +507,13 @@ impl DatabaseService {
         sizes: &str,
         from: &str,
         percent: f64,
-        pages: u64,
         wanted: u64,
+        filter: &str,
     ) -> Result<Option<WidthSample>, AppError> {
-        // Pages arrive in table order, so a LIMIT would keep only the oldest rows.
-        // Thin out at random instead, from an assumed 100 rows per page.
-        let sampled = pages as f64 * percent / 100.0;
-        let keep = (wanted as f64 / (sampled * 100.0).max(1.0)).min(1.0);
+        // Pages arrive in table order, so a LIMIT alone would keep only the oldest rows.
         let sql = format!(
-            "select array[{sizes}]::int4[] from {from} tablesample system ({percent}) where random() < {keep}"
+            "select array[{sizes}]::int4[] from {from} tablesample system ({percent})
+             where {filter} order by random() limit {wanted}"
         );
         match self.client.query(&sql, &[]).await {
             Ok(rows) => Ok(Some(
@@ -522,15 +533,22 @@ impl DatabaseService {
 
     /// Rows per storage relation, read through the parent so that only it needs
     /// a grant. Relations without rows are absent.
-    pub async fn exact_counts(&self, relation: &Relation) -> Result<HashMap<u32, f64>, AppError> {
+    pub async fn exact_counts(
+        &self,
+        relation: &Relation,
+        filter: &str,
+    ) -> Result<HashMap<u32, f64>, AppError> {
         if relation.storage.len() == 1 && relation.storage[0].oid == relation.oid {
-            let sql = format!("select count(*) from only {}", relation.sql_name);
+            let sql = format!(
+                "select count(*) from only {} where {filter}",
+                relation.sql_name
+            );
             let row = self.client.query_one(&sql, &[]).await?;
             return Ok(HashMap::from([(relation.oid, row.get::<_, i64>(0) as f64)]));
         }
 
         let sql = format!(
-            "select tableoid, count(*) from {} group by tableoid",
+            "select tableoid, count(*) from {} where {filter} group by tableoid",
             relation.sql_name
         );
         let rows = self.client.query(&sql, &[]).await?;
@@ -545,15 +563,15 @@ impl DatabaseService {
         &self,
         relation: &Relation,
         columns: &[&Column],
+        filter: &str,
     ) -> Result<HashMap<u32, KeyCounts>, AppError> {
-        let names: Vec<String> = columns.iter().map(|c| quote_ident(&c.name)).collect();
         let only = if relation.is_partitioned() {
             ""
         } else {
             "only "
         };
         let list = |f: &dyn Fn(usize) -> String| -> String {
-            (0..names.len()).map(f).collect::<Vec<_>>().join(", ")
+            (0..columns.len()).map(f).collect::<Vec<_>>().join(", ")
         };
         let keys = list(&|i| format!("k{i}"));
         // A row value is laid out like an index entry, but has a larger header.
@@ -565,7 +583,7 @@ impl DatabaseService {
                 format!("k{i}")
             }
         });
-        let null_header = (23 + names.len().div_ceil(8)).div_ceil(8) * 8;
+        let null_header = (23 + columns.len().div_ceil(8)).div_ceil(8) * 8;
         let sql = format!(
             "select part, is_null, n::float8, count(*)::float8,
                     avg(ceil((pg_column_size(row({row}))
@@ -574,11 +592,11 @@ impl DatabaseService {
              from (select part, n, {keys},
                           num_nonnulls({keys}) = 0 as is_null, num_nulls({keys}) > 0 as has_null
                    from (select t.tableoid as part, {}, count(*) as n
-                         from {only}{} t group by t.tableoid, {}) g) k
+                         from {only}{} t where {filter} group by t.tableoid, {}) g) k
              group by part, is_null, n",
-            list(&|i| format!("t.{} as k{i}", names[i])),
+            list(&|i| format!("{} as k{i}", columns[i].sql)),
             relation.sql_name,
-            list(&|i| format!("t.{}", names[i])),
+            list(&|i| columns[i].sql.clone()),
         );
         let mut counts: HashMap<u32, KeyCounts> = HashMap::new();
         for r in self.client.query(&sql, &[]).await? {
@@ -604,28 +622,39 @@ impl DatabaseService {
         storage: &Storage,
         rows: f64,
         columns: &[&Column],
+        filter: &str,
     ) -> Result<Option<Vec<SampledValues>>, AppError> {
         if storage.pages == 0 || rows < 1.0 {
             return Ok(None);
         }
-        let percent = (100.0 * COMBINATION_PAGES / storage.pages as f64).min(100.0);
+        // `rows` counts the rows that meet the condition; if they are few, read more pages.
+        let per_page = rows / storage.pages as f64;
+        let pages = COMBINATION_PAGES * (1.0 / per_page).clamp(1.0, 5.0);
+        let percent = (100.0 * pages / storage.pages as f64).min(100.0);
         let keep = (COMBINATION_PAGES / (rows * percent / 100.0)).min(1.0);
-        let names: Vec<String> = columns.iter().map(|c| quote_ident(&c.name)).collect();
-        let all = names.join(", ");
-        let each: Vec<String> = names.iter().map(|n| format!("({n})")).collect();
+        let names =
+            |f: &dyn Fn(usize) -> String| -> Vec<String> { (0..columns.len()).map(f).collect() };
+        let all = names(&|i| format!("k{i}")).join(", ");
+        // With a single column, the column and the combination are the same.
+        let mut sets = names(&|i| format!("(k{i})"));
+        if sets.len() > 1 {
+            sets.push(format!("({all})"));
+        }
+        let values = names(&|i| format!("{} as k{i}", columns[i].sql)).join(", ");
         let sql = format!(
             "select sum(n)::float8, count(*)::float8, count(*) filter (where n = 1)::float8
              from (select grouping({all}) as g, count(*) as n
-                   from (select {all} from only {}
-                         tablesample system ({percent}) where random() < {keep}) s
-                   group by grouping sets ({}, ({all}))) k
+                   from (select {values} from only {}
+                         tablesample system ({percent})
+                         where random() < {keep} and {filter}) s
+                   group by grouping sets ({})) k
              group by g order by g desc",
             storage.sql_name,
-            each.join(", "),
+            sets.join(", "),
         );
         match self.client.query(&sql, &[]).await {
             // The same column twice gives fewer groups; there is nothing to learn then.
-            Ok(found) if found.len() == columns.len() + 1 => Ok(Some(
+            Ok(found) if found.len() == sets.len() => Ok(Some(
                 found
                     .iter()
                     .map(|r| SampledValues {
@@ -639,6 +668,65 @@ impl DatabaseService {
             Err(e) if e.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Rows that meet a condition, as a share of all rows, and its relative error.
+    /// `None` when the rows cannot be read.
+    pub async fn share_of_rows(
+        &self,
+        storage: &Storage,
+        filter: &str,
+    ) -> Result<Option<(f64, f64)>, AppError> {
+        if storage.pages == 0 {
+            return Ok(Some((0.0, 0.0)));
+        }
+        let percent = (100.0 * CONDITION_PAGES / storage.pages as f64).min(100.0);
+        let sql = format!(
+            "select count(*)::float8, count(*) filter (where {filter})::float8,
+                    count(distinct (ctid::text::point)[0]) filter (where {filter})::float8
+             from only {} tablesample system ({percent})",
+            storage.sql_name
+        );
+        match self.client.query_one(&sql, &[]).await {
+            Ok(r) => {
+                let (all, matching, pages): (f64, f64, f64) = (r.get(0), r.get(1), r.get(2));
+                let share = matching / all.max(1.0);
+                // Matching rows are often neighbours, so pages count, not rows.
+                let error = if percent >= 100.0 {
+                    0.0
+                } else {
+                    2.0 / pages.max(1.0).sqrt()
+                };
+                Ok(Some((share, error)))
+            }
+            Err(e) if e.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The type of an expression over the columns of a relation.
+    pub async fn expression_type(
+        &self,
+        relation: &Relation,
+        sql: &str,
+    ) -> Result<TypeInfo, AppError> {
+        let statement = self
+            .client
+            .prepare(&format!("select {sql} from {}", relation.sql_name))
+            .await
+            .map_err(|e| {
+                AppError::Validation(format!("cannot use {sql} as a key: {}", describe(&e)))
+            })?;
+        self.type_info(statement.columns()[0].type_().oid()).await
+    }
+
+    /// Fails with the reason when PostgreSQL does not accept a condition.
+    pub async fn check_condition(&self, relation: &Relation, sql: &str) -> Result<(), AppError> {
+        self.client
+            .prepare(&format!("select from {} where {sql}", relation.sql_name))
+            .await
+            .map_err(|e| AppError::Validation(format!("invalid condition: {}", describe(&e))))?;
+        Ok(())
     }
 
     /// Column sets that a unique index or primary key covers, by relation OID.
@@ -770,10 +858,6 @@ impl DatabaseService {
         }
         Ok(out)
     }
-}
-
-pub fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 /// A `search_path` value from schema names written as in SQL.

@@ -18,6 +18,10 @@ pub struct TypeInfo {
 #[derive(Debug, Clone)]
 pub struct Column {
     pub name: String,
+    /// The quoted name, or the expression an index is built on.
+    pub sql: String,
+    /// The column whose statistics describe the values.
+    pub stats_from: String,
     pub ty: TypeInfo,
     pub typmod: i32,
     /// A virtual generated column: computed when read, stored as NULL.

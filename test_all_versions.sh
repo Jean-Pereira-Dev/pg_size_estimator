@@ -48,7 +48,7 @@ done
 table() {
     awk -v exact="$1" '
         /^== PostgreSQL/ { version = $3; versions[++nv] = version }
-        / estimated .* actual .* error / {
+        /^(index |  exact |column |add |growth ).* estimated .* MB  actual .* error / {
             if ((/^  exact /) != exact) next
             line = $0
             sub(/^(  exact |index )/, "", line)
