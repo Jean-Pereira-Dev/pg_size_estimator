@@ -3,21 +3,38 @@
 use crate::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
 use crate::models::relation::{Column, ColumnStats, Relation, Storage, TypeInfo};
 use crate::services::database_service::{
-    DatabaseService, SampledValues, StatsMap, WidthSample, NO_FILTER, SAMPLED_PARTITIONS,
+    DatabaseService, GinEntries, GinSample, SampledValues, StatsMap, WidthSample, NO_FILTER,
+    SAMPLED_PARTITIONS,
 };
 use crate::services::index_sql::{self, Key};
 use crate::services::layout::{self, Attr, BtreeKeys, StoredRow, TupleSize, PAGE};
+use crate::services::other_indexes::{self, GinKeys};
 use crate::utils::error::AppError;
 use serde_json::json;
+use std::collections::BTreeMap;
 
 pub struct EstimationController {
     db: DatabaseService,
     exact_count: bool,
 }
 
+/// The access method of an index.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum IndexMethod {
+    #[default]
+    Btree,
+    /// For jsonb, arrays and full-text search
+    Gin,
+    /// For very large tables in the order of the column
+    Brin,
+}
+
 /// Clauses of `CREATE INDEX` that change its size.
 #[derive(Debug, Clone, Default)]
 pub struct IndexOptions {
+    pub method: IndexMethod,
+    /// Use `jsonb_path_ops` in a GIN index.
+    pub path_ops: bool,
     pub unique: bool,
     /// Columns stored in the index but not part of the key.
     pub include: Vec<String>,
@@ -295,7 +312,8 @@ impl EstimationController {
                     "INCLUDE accepts columns only, no expressions".into(),
                 ));
             }
-            if !included && column.ty.btree_dedup.is_none() {
+            if options.method == IndexMethod::Btree && !included && column.ty.btree_dedup.is_none()
+            {
                 return Err(AppError::Validation(format!(
                     "type {} of column '{}' cannot be used in a B-tree index",
                     column.ty.name, column.name
@@ -308,7 +326,7 @@ impl EstimationController {
                 )));
             }
             let mut key = column.clone();
-            if !included {
+            if !included && options.method == IndexMethod::Btree {
                 key.ty.attr = key.ty.key_attr;
             }
             keys.push(key);
@@ -318,6 +336,11 @@ impl EstimationController {
             Some(text) => self.condition(&rel, text).await?,
             None => NO_FILTER.to_string(),
         };
+        if options.method != IndexMethod::Btree {
+            return self
+                .estimate_other_index(&rel, columns, &keys, options, &filter)
+                .await;
+        }
         let partial = options.condition.is_some();
         let no_stats = keys
             .iter()
@@ -538,6 +561,145 @@ impl EstimationController {
                 "per_key_bytes": tuple.avg.round() as u64,
                 "deduplication": dedup,
                 "btree_page_size": PAGE,
+            }),
+        })
+    }
+
+    async fn estimate_other_index(
+        &self,
+        rel: &Relation,
+        names: &[String],
+        keys: &[&Column],
+        options: &IndexOptions,
+        filter: &str,
+    ) -> Result<EstimationOutput, AppError> {
+        let refuse = |text: &str| Err(AppError::Validation(text.into()));
+        if options.unique || !options.include.is_empty() {
+            return refuse("UNIQUE and INCLUDE are estimated for B-tree indexes only");
+        }
+        let mut basis = Basis::new();
+        let stats = self.db.stats(rel).await?;
+        let heap_tuple = self.whole_row_size(rel, &stats).await?;
+        let rows = self.rows(rel, heap_tuple, &mut basis).await?;
+        let (mut low, mut size, mut high) = (0, 0, 0);
+
+        let name = if options.method == IndexMethod::Brin {
+            if options.path_ops {
+                return refuse("jsonb_path_ops belongs to GIN indexes");
+            }
+            if let Some(c) = keys.iter().find(|c| c.ty.btree_dedup.is_none()) {
+                return Err(AppError::Validation(format!(
+                    "BRIN is estimated for types with an order, not for {}",
+                    c.ty.name
+                )));
+            }
+            let sample = self.widths(rel, keys, &stats, &mut basis).await?;
+            let sizes: Vec<f64> = (0..keys.len())
+                .map(|i| {
+                    let known: Vec<u64> = sample.iter().filter_map(|r| r[i]).collect();
+                    known.iter().sum::<u64>() as f64 / known.len().max(1) as f64
+                })
+                .collect();
+            for storage in &rel.storage {
+                size += other_indexes::brin_bytes(storage.pages as f64, &sizes);
+            }
+            (low, high) = (size, size);
+            "BRIN"
+        } else {
+            let [key] = keys else {
+                return refuse("GIN is estimated for one column");
+            };
+            let entries = match (key.ty.name.as_str(), options.path_ops) {
+                ("jsonb", false) => GinEntries::Json,
+                ("jsonb", true) => GinEntries::JsonPaths,
+                (_, true) => return refuse("jsonb_path_ops needs a jsonb column"),
+                ("tsvector", _) => GinEntries::TextSearch,
+                (name, _) if name.ends_with("[]") => GinEntries::Array,
+                (name, _) => {
+                    return Err(AppError::Validation(format!(
+                        "GIN is estimated for jsonb, arrays and tsvector, not for {name}"
+                    )))
+                }
+            };
+            for (storage, all_rows) in rel.storage.iter().zip(&rows.per_storage) {
+                let sample = self
+                    .db
+                    .gin_keys(storage, key, entries, filter, self.exact_count)
+                    .await?;
+                let memory = self.db.gin_build_limit(storage.pages).await?;
+                let mut count = sample.rows;
+                let mut share_error = 0.0;
+                if !self.exact_count {
+                    let (share, error) = self
+                        .db
+                        .share_of_rows(storage, filter)
+                        .await?
+                        .unwrap_or((1.0, 0.0));
+                    (count, share_error) = ((all_rows * share).round(), error);
+                    if options.condition.is_none() {
+                        share_error = 0.0;
+                    }
+                }
+                let pages = storage.pages as f64;
+                let sizes = gin_groups(&sample, count, pages).map(|groups| {
+                    let fits = other_indexes::gin_build_memory(&groups) <= memory;
+                    let bytes = |fill| other_indexes::gin_bytes(&groups, fill);
+                    if fits {
+                        [bytes(other_indexes::GIN_FILL_SORTED); 3]
+                    } else {
+                        [
+                            bytes(other_indexes::GIN_FILL_BEST),
+                            bytes(other_indexes::GIN_FILL_ROUNDS),
+                            bytes(other_indexes::GIN_FILL_SORTED),
+                        ]
+                    }
+                });
+                let least = sizes.iter().flatten().min().copied().unwrap_or(0);
+                let most = sizes.iter().flatten().max().copied().unwrap_or(0);
+                // The fill of the pages varies by a few percent.
+                low += (least as f64 * 0.95 * (1.0 - share_error).max(0.0)) as u64;
+                size += sizes[1][1];
+                high += (most as f64 * 1.05 * (1.0 + share_error)) as u64;
+            }
+            basis.assume(
+                Confidence::Medium,
+                "a GIN index that CREATE INDEX writes; later changes, maintenance_work_mem and parallel workers affect its size",
+            );
+            "GIN"
+        };
+        if let Some(confidence) = range_confidence(low, size, high) {
+            basis.assume(
+                confidence,
+                "how often keys repeat comes from a sample (see the size range); --exact-count counts them, but reads the whole table",
+            );
+        }
+
+        Ok(EstimationOutput {
+            object: format!(
+                "{name} index on {} ({}{}){}",
+                rel.name,
+                names.join(", "),
+                if options.path_ops {
+                    " jsonb_path_ops"
+                } else {
+                    ""
+                },
+                options
+                    .condition
+                    .as_ref()
+                    .map(|c| format!(" where {c}"))
+                    .unwrap_or_default()
+            ),
+            estimated_size_bytes: size,
+            confidence: basis.confidence,
+            notes: format!("{name} index with default settings, as written by CREATE INDEX."),
+            assumptions: basis.assumptions,
+            details: json!({
+                "rows": rows.total as u64,
+                "partitioned": rel.is_partitioned(),
+                "partitions": rel.partition_count(),
+                "size_low_bytes": low,
+                "size_high_bytes": high,
             }),
         })
     }
@@ -909,7 +1071,9 @@ fn distinct_values(stats: &ColumnStats, count: f64) -> Distinct {
     }
     let sampled = stats.sampled_rows * (1.0 - stats.null_frac);
     let error = 2.0 / (sampled * sampled / (2.0 * n)).sqrt();
-    let high = if !stats.common.is_empty() {
+    // With fewer rows in the sample than values, most values were seen once at most. A
+    // few pairs then fit both evenly repeated values and a mix of repeated and unique ones.
+    let high = if !stats.common.is_empty() || n > sampled {
         // Values not in the sample hold about as many rows as those seen once,
         // and at most `n` values were seen once.
         n + filled * (n / sampled).min(1.0)
@@ -964,6 +1128,64 @@ fn distinct_keys(stats: &[Option<&ColumnStats>], count: f64, key_rows: f64) -> D
 fn haas_stokes(s: &SampledValues, rows: f64) -> f64 {
     let n = s.rows * s.distinct / (s.rows - s.once + s.once * s.rows / rows.max(s.rows));
     n.clamp(s.distinct, rows.max(s.distinct))
+}
+
+/// Keys in a sample seen at least this often are common: their share is known well.
+const COMMON_IN_SAMPLE: f64 = 10.0;
+
+/// Project the keys of a GIN sample to `rows` rows: few, likely and many rare keys.
+fn gin_groups(sample: &GinSample, rows: f64, table_pages: f64) -> [Vec<GinKeys>; 3] {
+    let scale = if sample.rows > 0.0 {
+        rows / sample.rows
+    } else {
+        0.0
+    };
+    if scale <= 1.0 {
+        return [(); 3].map(|_| sample.groups.clone()); // every row was read
+    }
+    let (common, rare): (Vec<GinKeys>, Vec<GinKeys>) = sample
+        .groups
+        .iter()
+        .partition(|g| g.rows >= COMMON_IN_SAMPLE);
+    // Keys of one size often come from the same field, so they repeat in a similar way.
+    let mut kinds: BTreeMap<u64, Vec<GinKeys>> = BTreeMap::new();
+    for g in rare {
+        kinds
+            .entry((g.size / 8.0).ceil() as u64)
+            .or_default()
+            .push(g);
+    }
+    let mut result = [-2.0, 0.0, 2.0].map(|deviations: f64| {
+        common
+            .iter()
+            .map(|g| GinKeys {
+                rows: ((g.rows + deviations * g.rows.sqrt()) * scale).min(rows),
+                ..*g
+            })
+            .collect::<Vec<_>>()
+    });
+    for kind in kinds.values() {
+        let seen = SampledValues {
+            rows: kind.iter().map(|g| g.rows * g.keys).sum(),
+            distinct: kind.iter().map(|g| g.keys).sum(),
+            once: kind.iter().filter(|g| g.rows == 1.0).map(|g| g.keys).sum(),
+        };
+        let entries = seen.rows * scale;
+        let bytes: f64 = kind.iter().map(|g| g.size * g.rows * g.keys).sum();
+        let distinct = sampled_keys(&seen, entries);
+        for (groups, keys) in result
+            .iter_mut()
+            .zip([distinct.low, distinct.typical, distinct.high])
+        {
+            groups.push(GinKeys {
+                rows: entries / keys,
+                keys,
+                size: bytes / seen.rows,
+                span: table_pages,
+            });
+        }
+    }
+    result
 }
 
 /// Different keys when only a sample is available, as for a partial index.
@@ -1178,6 +1400,20 @@ mod tests {
             typmod: -1,
             btree_dedup: Some(true),
         }
+    }
+
+    #[test]
+    fn a_mix_of_repeated_and_unique_values_stays_in_range() {
+        // Measured on 20 million rows with 18.7 million different values.
+        let stats = ColumnStats {
+            avg_width: 25,
+            null_frac: 0.0,
+            n_distinct: -0.6,
+            common: Vec::new(),
+            sampled_rows: 30_000.0,
+        };
+        let distinct = distinct_values(&stats, 20_000_000.0);
+        assert!(distinct.low < 18_678_813.0 && 18_678_813.0 < distinct.high);
     }
 
     #[test]

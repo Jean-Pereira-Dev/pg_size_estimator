@@ -41,7 +41,7 @@ for the host (`localhost`) and port (`5432`), the default is `dev_test`.
 | `tests/physical_validation_integration.rs` | One table from creation to column, index and view |
 | `tests/feature_coverage_integration.rs` | Every feature once |
 | `tests/basic_integration_tests.rs` | Errors and response time |
-| `tests/types_integration.rs` | Every column type as a column and as an index; indexes on several columns, `UNIQUE` and `INCLUDE`, also on partitions and materialized views |
+| `tests/types_integration.rs` | Every column type as a column and as an index; indexes on several columns, `UNIQUE`, `INCLUDE`, conditions and expressions, also on partitions and materialized views; GIN and BRIN; refused SQL |
 | `tests/commands_integration.rs` | Every command of the real program, as text and JSON |
 | `tests/cli_help_options_integration.rs` | Command-line options |
 

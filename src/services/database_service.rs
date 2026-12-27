@@ -4,6 +4,7 @@ use crate::config::database::{DatabaseConfig, SslMode};
 use crate::models::relation::{Column, ColumnStats, Relation, Storage, TypeInfo};
 use crate::services::index_sql::quote_ident;
 use crate::services::layout::{Attr, KeyGroup, PAGE};
+use crate::services::other_indexes::GinKeys;
 use crate::services::tls;
 use crate::utils::error::{describe, AppError};
 use log::{info, warn};
@@ -22,6 +23,78 @@ const SAMPLE_PAGES: u64 = 500;
 const SAMPLE_ROWS: u64 = 10_000;
 /// Largest partitions sampled; the others are assumed to look alike.
 pub const SAMPLED_PARTITIONS: usize = 5;
+
+/// How a GIN index takes a value apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GinEntries {
+    Array,
+    TextSearch,
+    Json,
+    /// `jsonb_path_ops`
+    JsonPaths,
+}
+
+impl GinEntries {
+    /// A subquery with one row `k` for each key in `d.v`.
+    fn sql(self) -> &'static str {
+        match self {
+            GinEntries::Array => "select distinct u.k from unnest(d.v) u(k)",
+            GinEntries::TextSearch => "select u.k from unnest(tsvector_to_array(d.v)) u(k)",
+            // Object keys and array strings share a kind. Long values are hashed.
+            GinEntries::Json => {
+                "with recursive w(v, in_array) as (
+                     select d.v, false
+                     union all
+                     select x.v, x.in_array from w cross join lateral (
+                         select value, false from jsonb_each(
+                             case jsonb_typeof(w.v) when 'object' then w.v end)
+                         union all
+                         select value, true from jsonb_array_elements(
+                             case jsonb_typeof(w.v) when 'array' then w.v end)
+                     ) x(v, in_array)
+                 )
+                 select distinct case when octet_length(t) > 125 then left(md5(t), 9) else kind || t end
+                 from (
+                     select 'k' as kind, o.key as t from w cross join lateral jsonb_object_keys(
+                         case jsonb_typeof(w.v) when 'object' then w.v end) o(key)
+                     union all
+                     select case jsonb_typeof(v)
+                                when 'string' then case when in_array then 'k' else 's' end
+                                when 'number' then 'n'
+                                when 'boolean' then 'b'
+                                else '0' end,
+                            case jsonb_typeof(v)
+                                when 'number' then trim_scale((v #>> '{}')::numeric)::text
+                                when 'boolean' then left(v #>> '{}', 1)
+                                else coalesce(v #>> '{}', '') end
+                     from w where jsonb_typeof(v) not in ('object', 'array')
+                 ) e"
+            }
+            GinEntries::JsonPaths => {
+                "with recursive w(v, path) as (
+                     select d.v, ''
+                     union all
+                     select x.v, x.path from w cross join lateral (
+                         select value, w.path || '/' || key from jsonb_each(
+                             case jsonb_typeof(w.v) when 'object' then w.v end)
+                         union all
+                         select value, w.path from jsonb_array_elements(
+                             case jsonb_typeof(w.v) when 'array' then w.v end)
+                     ) x(v, path)
+                 )
+                 select distinct hashtext(path || '=' || v::text) from w
+                 where jsonb_typeof(v) not in ('object', 'array')"
+            }
+        }
+    }
+}
+
+/// Keys of a GIN index in the rows that were read.
+#[derive(Debug, Clone)]
+pub struct GinSample {
+    pub rows: f64,
+    pub groups: Vec<GinKeys>,
+}
 
 /// The condition of an index on all rows.
 pub const NO_FILTER: &str = "true";
@@ -702,6 +775,76 @@ impl DatabaseService {
             Err(e) if e.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Keys a GIN index would hold, from all rows or from about `SAMPLE_ROWS`.
+    pub async fn gin_keys(
+        &self,
+        storage: &Storage,
+        column: &Column,
+        entries: GinEntries,
+        filter: &str,
+        all_rows: bool,
+    ) -> Result<GinSample, AppError> {
+        let percent = (100.0 * COMBINATION_PAGES / storage.pages.max(1) as f64).min(100.0);
+        let (sample, limit) = if all_rows {
+            (String::new(), String::new())
+        } else {
+            (
+                format!("tablesample system ({percent})"),
+                format!("order by random() limit {SAMPLE_ROWS}"),
+            )
+        };
+        let sql = format!(
+            "with d as materialized (
+                 select {} as v, (ctid::text::point)[0] as page
+                 from only {} {sample} where {filter} {limit}
+             )
+             select (select count(*) from d)::float8, n::float8, count(*)::float8,
+                    avg(size)::float8, avg(span)::float8
+             from (select count(*) as n, max(pg_column_size(row(e.k)) - 24) as size,
+                          max(d.page) - min(d.page) + 1 as span
+                   from d left join lateral ({}) e(k) on true group by e.k) g
+             group by n, ceil(size / 8.0), floor(ln(span))", // entries are padded to 8 bytes
+            column.sql,
+            storage.sql_name,
+            entries.sql()
+        );
+        let found = self.client.query(&sql, &[]).await?;
+        Ok(GinSample {
+            rows: found.first().map_or(0.0, |r| r.get(0)),
+            groups: found
+                .iter()
+                .map(|r| GinKeys {
+                    rows: r.get(1),
+                    keys: r.get(2),
+                    size: r.get(3),
+                    span: r.get(4),
+                })
+                .collect(),
+        })
+    }
+
+    /// Memory in bytes a GIN build may use before it writes, for a table of `pages`
+    /// pages. Parallel builds, from PostgreSQL 18, always write all keys in order.
+    pub async fn gin_build_limit(&self, pages: u64) -> Result<f64, AppError> {
+        let row = self
+            .client
+            .query_one(
+                "select memory::float8,
+                        current_setting('server_version_num')::int >= 180000
+                        and $1 >= pg_size_bytes(current_setting('min_parallel_table_scan_size'))
+                        and workers > 0 and memory / 2 >= 32 * 1024 * 1024
+                 from (select pg_size_bytes(current_setting('maintenance_work_mem')) as memory,
+                              current_setting('max_parallel_maintenance_workers')::int as workers) s",
+                &[&((pages * PAGE) as i64)],
+            )
+            .await?;
+        Ok(if row.get(1) {
+            f64::INFINITY
+        } else {
+            row.get(0)
+        })
     }
 
     /// The type of an expression over the columns of a relation.

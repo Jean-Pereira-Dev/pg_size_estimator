@@ -3,7 +3,9 @@
 
 mod common;
 
-use pg_size_estimator::controllers::estimation_controller::{EstimationController, IndexOptions};
+use pg_size_estimator::controllers::estimation_controller::{
+    EstimationController, IndexMethod, IndexOptions,
+};
 use pg_size_estimator::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
 use pg_size_estimator::services::index_sql::split_list;
 use std::error::Error;
@@ -500,6 +502,7 @@ async fn complex_indexes() -> Result<(), Box<dyn Error>> {
                 unique,
                 include: split_list(include),
                 condition: (!condition.is_empty()).then(|| condition.to_string()),
+                ..Default::default()
             };
             let columns_list = split_list(columns);
             let estimate = normal.estimate_index(table, &columns_list, &options).await;
@@ -604,5 +607,115 @@ async fn keys_and_conditions_cannot_smuggle_sql() -> Result<(), Box<dyn Error>> 
     };
     let nothing = c.estimate_index("safe", &["i".into()], &options).await?;
     assert_eq!(nothing.estimated_size_bytes, 8192);
+    Ok(())
+}
+
+#[tokio::test]
+async fn gin_and_brin_indexes() -> Result<(), Box<dyn Error>> {
+    let normal = EstimationController::new(common::connect_required().await?);
+    let exact = EstimationController::new(common::connect_required().await?).with_exact_count(true);
+    let client = normal.db_service().client();
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS est_gin CASCADE;
+             CREATE SCHEMA est_gin;
+             SET search_path = est_gin;
+             CREATE TABLE docs AS
+             SELECT i, now() + i * interval '1 second' AS at, i % 4 = 0 AS active,
+                    jsonb_build_object(
+                        'id', i, 'city', 'city ' || i % 500, 'open', i % 2 = 0, 'none', null,
+                        'tags', jsonb_build_array('t' || i % 30, 'u' || (random() * 20000)::int),
+                        'item', jsonb_build_object('price', round((random() * 1000)::numeric, 2),
+                                                   'text', repeat(md5(i::text), i % 6))) AS data,
+                    ARRAY[i % 50, (random() * 5000)::int + 100] AS numbers,
+                    ARRAY['t' || i % 30, 'u' || (random() * 20000)::int] AS words,
+                    CASE WHEN i % 10 > 0 THEN
+                        to_tsvector('simple', 'word' || i % 100 || ' w' || (random() * 3000)::int
+                                              || ' ' || md5((i / 3)::text)) END AS search
+             FROM generate_series(1, 100000) i;
+             CREATE TABLE parts (LIKE docs) PARTITION BY RANGE (i);
+             CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM (0) TO (30000);
+             CREATE TABLE parts_2 PARTITION OF parts FOR VALUES FROM (30000) TO (MAXVALUE);
+             INSERT INTO parts SELECT * FROM docs;",
+        )
+        .await?;
+    exact
+        .db_service()
+        .client()
+        .batch_execute("SET search_path = est_gin")
+        .await?;
+    client.batch_execute("VACUUM ANALYZE").await?;
+
+    let mut failures = Vec::new();
+    // With little memory, PostgreSQL writes the keys in several rounds.
+    for (table, memory) in [("docs", "64MB"), ("parts", "64MB"), ("docs", "8MB")] {
+        for c in [&normal, &exact] {
+            c.db_service()
+                .client()
+                .batch_execute(&format!("SET maintenance_work_mem = '{memory}'"))
+                .await?;
+        }
+        for (method, column, path_ops, condition) in [
+            (IndexMethod::Gin, "data", false, None),
+            (IndexMethod::Gin, "data", true, None),
+            (IndexMethod::Gin, "data", false, Some("active")),
+            (IndexMethod::Gin, "(data->'tags')", false, None),
+            (IndexMethod::Gin, "numbers", false, None),
+            (IndexMethod::Gin, "words", false, None),
+            (IndexMethod::Gin, "search", false, None),
+            (IndexMethod::Brin, "at", false, None),
+            (IndexMethod::Brin, "i, at", false, None),
+        ] {
+            let options = IndexOptions {
+                method,
+                path_ops,
+                condition: condition.map(str::to_string),
+                ..Default::default()
+            };
+            let columns = split_list(column);
+            let estimate = normal.estimate_index(table, &columns, &options).await;
+            let counted = exact.estimate_index(table, &columns, &options).await;
+            let using = format!("{method:?}").to_uppercase();
+            let ops = if path_ops { " jsonb_path_ops" } else { "" };
+            let filter = condition.map(|c| format!(" WHERE {c}")).unwrap_or_default();
+            client
+                .batch_execute(&format!(
+                    "CREATE INDEX i ON {table} USING {using} ({column}{ops}){filter}"
+                ))
+                .await?;
+            let actual: i64 = client
+                .query_one(
+                    "SELECT pg_relation_size('i') + coalesce(sum(pg_relation_size(inhrelid)), 0)::int8
+                     FROM pg_inherits WHERE inhparent = 'i'::regclass",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
+            client.batch_execute("DROP INDEX i").await?;
+            let note = if memory == "8MB" { ", 8 MB memory" } else { "" };
+            let what = format!("{table} {using} ({column}{ops}){filter}{note}");
+            let range = ("size_low_bytes", "size_high_bytes");
+            compare(
+                &format!("index {what}"),
+                estimate,
+                actual,
+                range,
+                10.0,
+                true,
+                &mut failures,
+            );
+            compare(
+                &format!("  exact {what}"),
+                counted,
+                actual,
+                range,
+                10.0,
+                false,
+                &mut failures,
+            );
+        }
+    }
+    client.batch_execute("DROP SCHEMA est_gin CASCADE").await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }

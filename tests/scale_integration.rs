@@ -2,8 +2,11 @@
 //! predict: skewed and repeated values, rows that get wider over time, deleted rows
 //! and uneven partitions. PGSE_SCALE_ROWS sets the number of rows.
 
-use pg_size_estimator::controllers::estimation_controller::EstimationController;
+use pg_size_estimator::controllers::estimation_controller::{
+    EstimationController, IndexMethod, IndexOptions,
+};
 use pg_size_estimator::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
+use pg_size_estimator::services::index_sql::split_list;
 
 mod common;
 
@@ -118,7 +121,17 @@ async fn estimates_hold_at_scale() -> TestResult {
             INSERT INTO events
             SELECT i, now() - (i::float8 / {churned_rows} * 100) * interval '1 day', md5(i::text)
             FROM generate_series(1, {churned_rows}::bigint) i;
+
+            CREATE UNLOGGED TABLE articles WITH (autovacuum_enabled = off) AS
+            SELECT i AS id,
+                   jsonb_build_object('id', i, 'city', 'city ' || i % 500, 'open', i % 2 = 0,
+                                      'author', 'a' || (random() * {authors})::int) AS data,
+                   ARRAY[i % 50, (random() * {authors})::int + 100] AS tags,
+                   to_tsvector('simple', 'word' || i % 100 || ' w' || (random() * 50000)::int
+                                         || ' x' || i / 4) AS search
+            FROM generate_series(1, {churned_rows}::bigint) i;
             "#,
+            authors = rows / 100,
             customers = rows / 10,
             sessions = rows / 5,
             emails = rows / 2,
@@ -132,7 +145,7 @@ async fn estimates_hold_at_scale() -> TestResult {
     // VACUUM must run outside a transaction block.
     exec(&c, "VACUUM churned").await?;
     exec(&c, "ANALYZE orders").await?;
-    for table in ["churned", "parts", "events"] {
+    for table in ["churned", "parts", "events", "articles"] {
         exec(&c, &format!("ANALYZE {table}")).await?;
     }
 
@@ -185,6 +198,58 @@ async fn estimates_hold_at_scale() -> TestResult {
 
             exec(&c, "DROP INDEX scale_idx").await?;
         }
+    }
+
+    // Table, method, columns, jsonb_path_ops, condition and the limit in percent.
+    use IndexMethod::{Brin, Btree, Gin};
+    for (table, method, column_list, path_ops, condition, limit) in [
+        ("orders", Btree, "created_at", false, "status = 2", 5.0),
+        (
+            "orders",
+            Btree,
+            "session_id",
+            false,
+            "coupon IS NOT NULL",
+            5.0,
+        ),
+        ("orders", Btree, "lower(email)", false, "", 5.0),
+        ("orders", Brin, "created_at", false, "", 5.0),
+        ("articles", Btree, "(data->>'author')", false, "", 5.0),
+        ("articles", Gin, "data", false, "", 10.0),
+        ("articles", Gin, "data", true, "", 10.0),
+        ("articles", Gin, "tags", false, "", 10.0),
+        ("articles", Gin, "search", false, "", 10.0),
+    ] {
+        let options = IndexOptions {
+            method,
+            path_ops,
+            condition: (!condition.is_empty()).then(|| condition.to_string()),
+            ..Default::default()
+        };
+        let columns = split_list(column_list);
+        let estimate = c.estimate_index(table, &columns, &options).await?;
+        let counted = exact.estimate_index(table, &columns, &options).await?;
+
+        let using = format!("{method:?}").to_uppercase();
+        let ops = if path_ops { " jsonb_path_ops" } else { "" };
+        let filter = if condition.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {condition}")
+        };
+        exec(
+            &c,
+            &format!(
+                "CREATE INDEX scale_idx ON {table} USING {using} ({column_list}{ops}){filter}"
+            ),
+        )
+        .await?;
+        let actual = bytes(&c, "SELECT pg_relation_size('scale_idx')").await?;
+        exec(&c, "DROP INDEX scale_idx").await?;
+
+        let what = format!("{table} {using} ({column_list}{ops}){filter}");
+        report.check(&format!("index {what}"), &estimate, actual, 10.0);
+        report.check(&format!("  exact {what}"), &counted, actual, limit);
     }
 
     for (column_type, avg_length, value) in [

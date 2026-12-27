@@ -21,6 +21,8 @@ A local build raises the number in `build_number.txt`. Set `CI=1` to prevent tha
 | `src/services/tls.rs` | TLS |
 | `src/services/database_service.rs` | All catalog queries and sampling |
 | `src/services/layout.rs` | PostgreSQL page layout, as pure functions |
+| `src/services/other_indexes.rs` | GIN and BRIN layout, as pure functions |
+| `src/services/index_sql.rs` | Parses index expressions and conditions into quoted SQL |
 | `src/controllers/estimation_controller.rs` | Combines facts and layout into estimates |
 | `src/services/physical_validator.rs` | The `validate` command |
 | `src/views/cli.rs` | Text output |

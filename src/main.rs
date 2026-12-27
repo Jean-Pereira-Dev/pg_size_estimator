@@ -63,11 +63,15 @@ async fn run(cli: Cli) -> Result<ExitCode, AppError> {
         Command::Index {
             table,
             columns,
+            using,
+            path_ops,
             unique,
             include,
             condition,
         } => {
             let options = IndexOptions {
+                method: using,
+                path_ops,
                 unique,
                 include: split_list(&include),
                 condition,

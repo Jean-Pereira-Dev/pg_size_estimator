@@ -17,6 +17,9 @@
 - `--exact-count` counts rows and repeated index keys instead of using statistics.
 - [ACCURACY.md](ACCURACY.md) compares estimates with real sizes on every PostgreSQL version.
 - `index --unique` and `index --include`.
+- Partial indexes (`index --where`) and indexes on `lower(x)`, `upper(x)`, `date(x)` and
+  jsonb paths such as `data->>'city'`.
+- GIN indexes on jsonb, arrays and full-text search, and BRIN indexes (`index --using`).
 - Index columns that depend on each other, such as city and country, are recognised.
 - Known sizes for bit strings and ranges, which were guessed as text.
 - Index estimates show a size range when the statistics are not precise enough.

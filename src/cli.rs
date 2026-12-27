@@ -2,6 +2,7 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use pg_size_estimator::config::database::{ConnectionFlags, SslMode};
+use pg_size_estimator::controllers::estimation_controller::IndexMethod;
 
 #[derive(Parser)]
 #[command(
@@ -127,6 +128,12 @@ pub enum Command {
         /// Comma-separated columns, e.g. "customer_id,created_at". Also lower(x), upper(x),
         /// date(x) and data->>'key'
         columns: String,
+        /// Index type
+        #[arg(long, value_enum, default_value_t)]
+        using: IndexMethod,
+        /// Use jsonb_path_ops in a GIN index
+        #[arg(long)]
+        path_ops: bool,
         /// Estimate a UNIQUE index or primary key
         #[arg(long)]
         unique: bool,

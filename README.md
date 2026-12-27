@@ -109,10 +109,24 @@ Shows the size PostgreSQL reports, including indexes, TOAST and all partitions.
 pg_size_estimator -d shop index orders customer_id
 pg_size_estimator -d shop index orders 'customer_id,"Created At"'
 pg_size_estimator -d shop index orders id --unique --include status,total
+pg_size_estimator -d shop index orders created_at --where "status = 'open'"
+pg_size_estimator -d shop index orders "lower(email)"
+pg_size_estimator -d shop index orders "data->>'city'"
+pg_size_estimator -d shop index orders data --using gin
+pg_size_estimator -d shop index orders created_at --using brin
 ```
 
 Estimates a B-tree index, including the space PostgreSQL saves by merging repeated
 keys. On a partitioned table you get the total for all partitions.
+
+| Option | Accepts |
+|---|---|
+| columns | Column names, `lower(x)`, `upper(x)`, `date(x)`, and jsonb paths such as `data->>'city'` |
+| `--where` | Comparisons, `IN (...)`, `IS NULL`, `IS NOT NULL` and boolean columns, joined by `AND` |
+| `--using gin` | One `jsonb`, array or `tsvector` column; add `--path-ops` for `jsonb_path_ops` |
+| `--using brin` | Columns with an order, such as numbers and dates |
+
+Anything else is refused: what you type is never run as SQL.
 
 How often values repeat comes from PostgreSQL's statistics, which are a rough guess
 on large tables. If that matters, the confidence drops and `size_low_bytes` and
@@ -250,7 +264,7 @@ If the table was never analyzed, run `ANALYZE` first, or add `--exact-count`.
 1. **Read the facts.** Type sizes, alignment, row counts and partitions come from
    the PostgreSQL catalog. The number of different values comes from `pg_stats`.
 2. **Sample the data.** The tool reads how many bytes values take in about 500
-   random pages. It reads sizes, never the values themselves.
+   random pages. Only sizes and counts leave the server, never the values themselves.
 3. **Lay out the pages.** The same rules PostgreSQL uses (headers, alignment, NULL
    bitmaps, fillfactor, deduplication) give the number of rows per page, and so the
    size.
@@ -260,8 +274,10 @@ rejects any write.
 
 ## Limits
 
-- Only B-tree indexes on plain columns, with or without `UNIQUE` and `INCLUDE`. No GIN,
-  GiST, BRIN, partial or expression indexes.
+- GiST, SP-GiST and hash indexes are not supported, nor are expressions and conditions
+  other than those listed under [`index`](#index-how-big-will-a-new-index-be).
+- The size of a GIN index also depends on `maintenance_work_mem` and on parallel
+  workers. The estimate assumes the settings of your session.
 - Estimates describe a freshly built object. Tables and indexes grow beyond that
   with updates and deletes (bloat).
 - Compression of large values (TOAST) is not modelled, so long text and JSON may
