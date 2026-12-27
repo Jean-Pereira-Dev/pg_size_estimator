@@ -1,0 +1,530 @@
+//! Adds a column of every type, and an index on it, and compares the estimates with
+//! the real sizes.
+
+mod common;
+
+use pg_size_estimator::controllers::estimation_controller::{EstimationController, IndexOptions};
+use pg_size_estimator::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
+use std::error::Error;
+
+const MB: f64 = 1_048_576.0;
+
+const TYPES: &[(&str, &str)] = &[
+    ("smallint", "i % 32768"),
+    ("integer", "i"),
+    ("bigint", "i * 1000000"),
+    ("real", "i / 7.0"),
+    ("double precision", "i / 13.0"),
+    ("numeric", "i * 1.23456789"),
+    ("numeric(12,2)", "i * 1.23"),
+    ("money", "i::numeric / 100"),
+    ("boolean", "i % 2 = 0"),
+    ("\"char\"", "chr(65 + (i % 26)::int)"),
+    ("character(10)", "i::text"),
+    ("varchar(50)", "left(md5(i::text), (1 + i % 32)::int)"),
+    ("text", "repeat(md5(i::text), (1 + i % 6)::int) || i::text"),
+    ("name", "left(md5(i::text), (1 + i % 32)::int)"),
+    (
+        "bytea",
+        "decode(repeat(md5(i::text), (1 + i % 10)::int), 'hex')",
+    ),
+    ("uuid", "md5(i::text)::uuid"),
+    ("date", "date '2000-01-01' + i::int"),
+    ("time", "time '00:00:00' + i * interval '1 second'"),
+    (
+        "time with time zone",
+        "timetz '00:00:00+00' + i * interval '1 second'",
+    ),
+    (
+        "timestamp",
+        "timestamp '2000-01-01' + i * interval '1 second'",
+    ),
+    (
+        "timestamptz",
+        "timestamptz '2000-01-01 00:00:00+00' + i * interval '1 second'",
+    ),
+    ("interval", "i * interval '1 second'"),
+    (
+        "json",
+        "json_build_object('id', i, 's', repeat('x', (i % 80)::int))",
+    ),
+    (
+        "jsonb",
+        "jsonb_build_object('id', i, 's', repeat('x', (i % 80)::int))",
+    ),
+    (
+        "xml",
+        "xmlelement(name item, i::text || repeat('x', (i % 80)::int))",
+    ),
+    ("inet", "inet '10.0.0.0' + i"),
+    ("cidr", "network(inet '10.0.0.0/32' + i)"),
+    ("macaddr", "lpad(to_hex(i), 12, '0')"),
+    ("macaddr8", "lpad(to_hex(i), 16, '0')"),
+    ("bit(16)", "i::bit(16)"),
+    (
+        "bit varying(40)",
+        "substring(i::bit(40) from (1 + i % 40)::int)",
+    ),
+    ("point", "point(i, i + 1)"),
+    ("line", "line(point(i, 0), point(i + 1, 1))"),
+    ("lseg", "lseg(point(i, 0), point(i + 1, 1))"),
+    ("box", "box(point(i, 0), point(i + 1, 1))"),
+    ("path", "format('[(%s,0),(%s,1)]', i, i + 1)"),
+    (
+        "polygon",
+        "format('((%s,0),(%s,1),(%s,0))', i, i + 1, i + 2)",
+    ),
+    ("circle", "circle(point(i, i + 1), 1 + i % 100)"),
+    ("integer[]", "ARRAY[i::int, (i + 1)::int, (i + 2)::int]"),
+    ("text[]", "ARRAY[i::text, repeat('x', (1 + i % 80)::int)]"),
+    ("int4range", "int4range(i::int, (i + 10)::int)"),
+    ("numrange", "numrange(i::numeric, i::numeric + 0.5)"),
+    (
+        "tstzrange",
+        "tstzrange(
+            timestamptz '2000-01-01 00:00:00+00' + i * interval '1 second',
+            timestamptz '2000-01-01 00:00:00+00' + (i + 10) * interval '1 second'
+        )",
+    ),
+    (
+        "int4multirange",
+        "int4multirange(
+            int4range(i::int, (i + 5)::int),
+            int4range((i + 10)::int, (i + 15)::int)
+        )",
+    ),
+    (
+        "tsvector",
+        "to_tsvector('simple', 'word' || i::text || ' ' || repeat('x', (1 + i % 30)::int))",
+    ),
+    (
+        "tsquery",
+        "to_tsquery('simple', 'word' || i::text || ' & ' || repeat('x', (1 + i % 30)::int))",
+    ),
+    ("pg_lsn", "pg_lsn '0/0' + i::numeric"),
+    ("oid", "i::oid"),
+    ("mood", "(ARRAY['sad', 'ok', 'happy'])[1 + (i % 3)::int]"),
+    ("amount", "i * 1.23"),
+    (
+        "address",
+        "ROW('Street ' || i::text || repeat('x', (i % 30)::int), i::int)",
+    ),
+];
+
+fn compare(
+    what: &str,
+    output: Result<EstimationOutput, impl std::fmt::Display>,
+    actual: i64,
+    range_keys: (&str, &str),
+    tolerance: f64,
+    allow_range: bool,
+    failures: &mut Vec<String>,
+) {
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            let message = format!("{what}: estimation failed: {error}");
+            println!("{message}");
+            failures.push(message);
+            return;
+        }
+    };
+
+    let estimated = output.estimated_size_bytes as f64;
+    let actual = actual as f64;
+    let low = output.details[range_keys.0].as_f64();
+    let high = output.details[range_keys.1].as_f64();
+
+    let error = if actual == 0.0 {
+        if estimated == 0.0 {
+            0.0
+        } else {
+            f64::INFINITY
+        }
+    } else {
+        100.0 * (estimated - actual) / actual
+    };
+
+    let line = format!(
+        "{what:<40} estimated {:>9.1} MB  actual {:>9.1} MB  error {:>+6.1}%  range {:.1} to {:.1} MB  {}",
+        estimated / MB,
+        actual / MB,
+        error,
+        low.unwrap_or(f64::NAN) / MB,
+        high.unwrap_or(f64::NAN) / MB,
+        output.confidence,
+    );
+    println!("{line}");
+
+    // Widen each endpoint outward by 5% of its value.
+    let in_range = matches!(
+        (low, high),
+        (Some(low), Some(high))
+            if low <= high && actual >= low * 0.95 && actual <= high * 1.05
+    );
+
+    let accepted = error.abs() <= tolerance
+        || (allow_range && output.confidence < Confidence::High && in_range);
+
+    if !accepted {
+        failures.push(line);
+    }
+}
+
+#[tokio::test]
+async fn every_type_as_column_and_index() -> Result<(), Box<dyn Error>> {
+    let normal = EstimationController::new(common::connect_required().await?);
+    let exact = EstimationController::new(common::connect_required().await?).with_exact_count(true);
+
+    let client = normal.db_service().client();
+    let exact_client = exact.db_service().client();
+
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS est_types CASCADE;
+             CREATE SCHEMA est_types;
+             SET search_path = est_types, public;",
+        )
+        .await?;
+
+    exact_client
+        .batch_execute("SET search_path = est_types, public;")
+        .await?;
+
+    client
+        .batch_execute(
+            "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+             CREATE DOMAIN amount AS numeric(10,2);
+             CREATE TYPE address AS (street text, zip int);
+             -- PostgreSQL 16 and newer can leave up to 512 kB of empty pages at the end.
+             CREATE FUNCTION used_pages(regclass) RETURNS bigint LANGUAGE plpgsql AS $$
+             DECLARE n bigint;
+             BEGIN
+                 EXECUTE format('SELECT count(DISTINCT (ctid::text::point)[0]) FROM %s', $1) INTO n;
+                 RETURN n;
+             END $$;
+             CREATE TABLE base AS
+                 SELECT i AS id FROM generate_series(1, 100000) i;",
+        )
+        .await?;
+
+    client.batch_execute("VACUUM ANALYZE base").await?;
+
+    let mut failures = Vec::<String>::new();
+    let columns = [String::from("v")];
+    let column_range = (
+        "eventual_increase_low_bytes",
+        "eventual_increase_high_bytes",
+    );
+    let index_range = ("size_low_bytes", "size_high_bytes");
+
+    for &(ty, expr) in TYPES {
+        let result: Result<(), Box<dyn Error>> = async {
+            // Keep id identical to base while exposing bigint i to expressions.
+            client
+                .batch_execute(&format!(
+                    "CREATE TABLE wide AS
+                     SELECT id, ({expr})::{ty} AS v
+                     FROM (
+                         SELECT i::bigint AS i, i AS id
+                         FROM generate_series(1, 100000) i
+                     ) s;"
+                ))
+                .await?;
+
+            client.batch_execute("VACUUM ANALYZE wide").await?;
+
+            let variable: bool = client
+                .query_one(
+                    "SELECT t.typlen = -1
+                     FROM pg_attribute a
+                     JOIN pg_type t ON t.oid = a.atttypid
+                     WHERE a.attrelid = 'wide'::regclass
+                       AND a.attname = 'v'",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
+
+            let hint = if variable {
+                let average: i32 = client
+                    .query_one(
+                        "SELECT avg(
+                             pg_column_size(v)
+                             - CASE WHEN pg_column_size(v) > 127 THEN 4 ELSE 1 END
+                         )::int4
+                         FROM wide",
+                        &[],
+                    )
+                    .await?
+                    .try_get(0)?;
+
+                Some(u32::try_from(average)?)
+            } else {
+                None
+            };
+
+            let actual: i64 = client
+                .query_one(
+                    "SELECT (used_pages('wide') - used_pages('base')) * 8192",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
+
+            // CTAS columns are nullable, and every generated value is filled.
+            let without_hint = normal
+                .estimate_add_column(
+                    "base",
+                    ty,
+                    true,
+                    NewColumnAssumption::Filled,
+                    None,
+                )
+                .await;
+
+            let with_hint = normal
+                .estimate_add_column(
+                    "base",
+                    ty,
+                    true,
+                    NewColumnAssumption::Filled,
+                    hint,
+                )
+                .await;
+
+            compare(
+                &format!("column {ty}"),
+                without_hint,
+                actual,
+                column_range,
+                5.0,
+                true,
+                &mut failures,
+            );
+
+            compare(
+                &format!("column {ty} with length"),
+                with_hint,
+                actual,
+                column_range,
+                10.0,
+                false,
+                &mut failures,
+            );
+
+            let normal_index = normal.estimate_create_index("wide", &columns).await;
+            let exact_index = exact.estimate_create_index("wide", &columns).await;
+
+            match client
+                .batch_execute("CREATE INDEX wide_v ON wide (v)")
+                .await
+            {
+                Ok(()) => {
+                    let actual: i64 = client
+                        .query_one("SELECT pg_relation_size('wide_v')", &[])
+                        .await?
+                        .try_get(0)?;
+
+                    compare(
+                        &format!("index on {ty}"),
+                        normal_index,
+                        actual,
+                        index_range,
+                        10.0,
+                        true,
+                        &mut failures,
+                    );
+
+                    compare(
+                        &format!("  exact on {ty}"),
+                        exact_index,
+                        actual,
+                        index_range,
+                        5.0,
+                        false,
+                        &mut failures,
+                    );
+                }
+                Err(error) => {
+                    // A missing default B-tree operator class is expected for some types.
+                    if error.code()
+                        != Some(&tokio_postgres::error::SqlState::UNDEFINED_OBJECT)
+                    {
+                        return Err(error.into());
+                    }
+
+                    if normal_index.is_err() && exact_index.is_err() {
+                        println!("index on {ty}: not possible, and the tool says so");
+                    } else {
+                        for (what, succeeded) in [
+                            (format!("index on {ty}"), normal_index.is_ok()),
+                            (format!("  exact on {ty}"), exact_index.is_ok()),
+                        ] {
+                            if succeeded {
+                                let message = format!(
+                                    "{what}: estimator accepted an index PostgreSQL refused: {error}"
+                                );
+                                println!("{message}");
+                                failures.push(message);
+                            } else {
+                                println!("{what}: not possible, and the tool says so");
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = result {
+            let message = format!("{ty}: database or fixture error: {error}");
+            println!("{message}");
+            failures.push(message);
+        }
+
+        client
+            .batch_execute("DROP TABLE IF EXISTS est_types.wide")
+            .await?;
+    }
+
+    client
+        .batch_execute("DROP SCHEMA est_types CASCADE")
+        .await?;
+
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+/// Columns, INCLUDE columns, UNIQUE.
+const INDEXES: &[(&str, &str, bool)] = &[
+    ("customer, created", "", false),
+    ("status, customer", "", false),
+    ("city, country", "", false),
+    ("active, big", "", false),
+    ("small, big, active, note", "", false),
+    ("note, small", "", false),
+    ("price, customer", "", false),
+    ("country, city, status, active, small", "", false),
+    ("maybe, customer", "", false),
+    ("maybe, maybe_text", "", false),
+    ("a1, a2, a3, a4, a5, a6, a7, a8, maybe", "", false),
+    ("code, tags", "", false),
+    ("customer", "price, created", false),
+    ("status", "note", false),
+    ("created", "doc", false),
+    ("big", "", true),
+    ("customer, big", "", true),
+    ("big", "note, price", true),
+    ("maybe_unique", "", true),
+];
+
+#[tokio::test]
+async fn complex_indexes() -> Result<(), Box<dyn Error>> {
+    let normal = EstimationController::new(common::connect_required().await?);
+    let exact = EstimationController::new(common::connect_required().await?).with_exact_count(true);
+    let client = normal.db_service().client();
+    client
+        .batch_execute(
+            "DROP SCHEMA IF EXISTS est_complex CASCADE;
+             CREATE SCHEMA est_complex;
+             SET search_path = est_complex;
+             CREATE TABLE plain AS
+             SELECT i::bigint AS big, (i % 7)::smallint AS small, i % 3 = 0 AS active,
+                    (random() * 20000)::int AS customer,
+                    (ARRAY['new', 'paid', 'shipped', 'returned'])[1 + i % 4] AS status,
+                    'city ' || i % 500 AS city, 'country ' || i % 500 / 10 AS country,
+                    now() - i * interval '1 minute' AS created,
+                    left(md5(i::text), 1 + i % 32) AS note,
+                    (i % 1000 * 1.25)::numeric(12, 2) AS price,
+                    CASE WHEN i % 10 = 0 THEN i % 50 END AS maybe,
+                    CASE WHEN i % 5 = 0 THEN 'text ' || i % 100 END AS maybe_text,
+                    CASE WHEN i % 20 = 0 THEN i END AS maybe_unique,
+                    md5((i % 5000)::text)::uuid AS code, ARRAY['a', 'b' || i % 9] AS tags,
+                    json_build_object('n', i) AS doc,
+                    i % 2 AS a1, i % 2 AS a2, i % 2 AS a3, i % 2 AS a4,
+                    i % 2 AS a5, i % 2 AS a6, i % 2 AS a7, i % 2 AS a8
+             FROM generate_series(1, 200000) i;
+             CREATE TABLE parts (LIKE plain) PARTITION BY RANGE (big);
+             CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM (0) TO (30000);
+             CREATE TABLE parts_2 PARTITION OF parts FOR VALUES FROM (30000) TO (MAXVALUE);
+             INSERT INTO parts SELECT * FROM plain;
+             CREATE MATERIALIZED VIEW view AS SELECT * FROM plain;",
+        )
+        .await?;
+    exact
+        .db_service()
+        .client()
+        .batch_execute("SET search_path = est_complex")
+        .await?;
+    client.batch_execute("VACUUM ANALYZE").await?;
+
+    let split = |list: &str| -> Vec<String> {
+        list.split(',')
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty())
+            .collect()
+    };
+    let mut failures = Vec::new();
+    for table in ["plain", "parts", "view"] {
+        for &(columns, include, unique) in INDEXES {
+            // A unique index on a partitioned table must contain the partition key.
+            if table == "parts" && unique && !columns.contains("big") {
+                continue;
+            }
+            let options = IndexOptions {
+                unique,
+                include: split(include),
+            };
+            let columns_list = split(columns);
+            let estimate = normal.estimate_index(table, &columns_list, &options).await;
+            let counted = exact.estimate_index(table, &columns_list, &options).await;
+
+            let kind = if unique { "UNIQUE " } else { "" };
+            let mut clause = format!("({columns})");
+            if !include.is_empty() {
+                clause += &format!(" INCLUDE ({include})");
+            }
+            client
+                .batch_execute(&format!("CREATE {kind}INDEX i ON {table} {clause}"))
+                .await?;
+            let actual: i64 = client
+                .query_one(
+                    "SELECT pg_relation_size('i') + coalesce(sum(pg_relation_size(inhrelid)), 0)::int8
+                     FROM pg_inherits WHERE inhparent = 'i'::regclass",
+                    &[],
+                )
+                .await?
+                .try_get(0)?;
+            client.batch_execute("DROP INDEX i").await?;
+
+            let range = ("size_low_bytes", "size_high_bytes");
+            let what = format!("{table} {kind}{clause}");
+            compare(
+                &format!("index {what}"),
+                estimate,
+                actual,
+                range,
+                10.0,
+                true,
+                &mut failures,
+            );
+            compare(
+                &format!("  exact {what}"),
+                counted,
+                actual,
+                range,
+                5.0,
+                false,
+                &mut failures,
+            );
+        }
+    }
+    client
+        .batch_execute("DROP SCHEMA est_complex CASCADE")
+        .await?;
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}

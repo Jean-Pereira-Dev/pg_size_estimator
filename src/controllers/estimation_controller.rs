@@ -2,7 +2,9 @@
 
 use crate::models::estimation::{Confidence, EstimationOutput, NewColumnAssumption};
 use crate::models::relation::{Column, ColumnStats, Relation, Storage, TypeInfo};
-use crate::services::database_service::{DatabaseService, StatsMap, WidthSample};
+use crate::services::database_service::{
+    DatabaseService, SampledValues, StatsMap, WidthSample, SAMPLED_PARTITIONS,
+};
 use crate::services::layout::{self, Attr, BtreeKeys, StoredRow, TupleSize, PAGE};
 use crate::utils::error::AppError;
 use serde_json::json;
@@ -10,6 +12,14 @@ use serde_json::json;
 pub struct EstimationController {
     db: DatabaseService,
     exact_count: bool,
+}
+
+/// Clauses of `CREATE INDEX` that change its size.
+#[derive(Debug, Clone, Default)]
+pub struct IndexOptions {
+    pub unique: bool,
+    /// Columns stored in the index but not part of the key.
+    pub include: Vec<String>,
 }
 
 /// Row counts, one per storage relation.
@@ -242,7 +252,18 @@ impl EstimationController {
         table: &str,
         columns: &[String],
     ) -> Result<EstimationOutput, AppError> {
-        if columns.is_empty() || columns.len() > 32 {
+        self.estimate_index(table, columns, &IndexOptions::default())
+            .await
+    }
+
+    /// Like `estimate_create_index`, for `UNIQUE` and `INCLUDE`.
+    pub async fn estimate_index(
+        &self,
+        table: &str,
+        columns: &[String],
+        options: &IndexOptions,
+    ) -> Result<EstimationOutput, AppError> {
+        if columns.is_empty() || columns.len() + options.include.len() > 32 {
             return Err(AppError::Validation(
                 "an index needs between 1 and 32 columns".into(),
             ));
@@ -255,11 +276,12 @@ impl EstimationController {
             rel.storage.retain(|s| s.oid == oid);
         }
         let mut keys = Vec::new();
-        for name in columns {
+        for (i, name) in columns.iter().chain(&options.include).enumerate() {
             let column = rel.column(name).ok_or_else(|| {
                 AppError::Validation(format!("column '{name}' not found in {}", rel.name))
             })?;
-            if column.ty.btree_dedup.is_none() {
+            let included = i >= columns.len();
+            if !included && column.ty.btree_dedup.is_none() {
                 return Err(AppError::Validation(format!(
                     "type {} of column '{}' cannot be used in a B-tree index",
                     column.ty.name, column.name
@@ -272,7 +294,9 @@ impl EstimationController {
                 )));
             }
             let mut key = column.clone();
-            key.ty.attr = key.ty.key_attr;
+            if !included {
+                key.ty.attr = key.ty.key_attr;
+            }
             keys.push(key);
         }
         let keys: Vec<&Column> = keys.iter().collect();
@@ -281,6 +305,13 @@ impl EstimationController {
         let stats = self.db.stats(&rel).await?;
         let sample = self.widths(&rel, &keys, &stats, &mut basis).await?;
         let attrs: Vec<Attr> = keys.iter().map(|c| c.ty.attr).collect();
+        // Inner pages hold the key columns only.
+        let separator = tuple_size(
+            sample
+                .iter()
+                .map(|r| layout::index_tuple(&attrs[..columns.len()], &r[..columns.len()])),
+        )
+        .avg;
         let null_only = sample
             .iter()
             .filter(|r| r.iter().all(Option::is_none))
@@ -304,12 +335,16 @@ impl EstimationController {
             );
         }
 
-        let dedup = keys.iter().all(|c| c.ty.btree_dedup == Some(true));
+        // PostgreSQL never merges entries of these indexes when it builds them.
+        let dedup = !options.unique
+            && options.include.is_empty()
+            && keys.iter().all(|c| c.ty.btree_dedup == Some(true));
         let btree = |groups, null_rows| {
             layout::btree_bytes(&BtreeKeys {
                 groups,
                 null_rows,
                 uniform: tuple.uniform,
+                separator,
                 dedup,
             })
         };
@@ -362,7 +397,17 @@ impl EstimationController {
                 let distinct = if proven {
                     Distinct::exactly(key_rows)
                 } else {
-                    distinct_keys(&column_stats, *count, key_rows)
+                    let independent = distinct_keys(&column_stats, *count, key_rows);
+                    let sample =
+                        if dedup && keys.len() > 1 && rel.storage.len() <= SAMPLED_PARTITIONS {
+                            self.db.sample_combinations(storage, *count, &keys).await?
+                        } else {
+                            None
+                        };
+                    match sample {
+                        Some(sample) => dependent_keys(independent, &sample, key_rows),
+                        None => independent,
+                    }
                 };
                 let common: Vec<f64> = match column_stats[..] {
                     [Some(s)] if !proven => s.common.iter().map(|f| f * count).collect(),
@@ -397,7 +442,17 @@ impl EstimationController {
         }
 
         Ok(EstimationOutput {
-            object: format!("index on {} ({})", rel.name, columns.join(", ")),
+            object: format!(
+                "{}index on {} ({}){}",
+                if options.unique { "unique " } else { "" },
+                rel.name,
+                columns.join(", "),
+                if options.include.is_empty() {
+                    String::new()
+                } else {
+                    format!(" include ({})", options.include.join(", "))
+                }
+            ),
             estimated_size_bytes: size,
             confidence: basis.confidence,
             notes: if rel.is_partitioned() {
@@ -759,6 +814,35 @@ fn distinct_keys(stats: &[Option<&ColumnStats>], count: f64, key_rows: f64) -> D
     }
 }
 
+/// The estimator ANALYZE uses, by Haas and Stokes.
+fn haas_stokes(s: &SampledValues, rows: f64) -> f64 {
+    let n = s.rows * s.distinct / (s.rows - s.once + s.once * s.rows / rows.max(s.rows));
+    n.clamp(s.distinct, rows.max(s.distinct))
+}
+
+/// Correct the number of keys for columns that depend on each other. `sample` holds
+/// each column and then all of them; since every estimate from it has the same bias,
+/// their ratio is more reliable than the numbers themselves.
+fn dependent_keys(keys: Distinct, sample: &[SampledValues], key_rows: f64) -> Distinct {
+    let Some((all, each)) = sample.split_last() else {
+        return keys;
+    };
+    let together = haas_stokes(all, key_rows);
+    let product: f64 = each.iter().map(|s| haas_stokes(s, key_rows)).product();
+    let ratio = (together / product.min(key_rows).max(1.0)).min(1.0);
+    // Skew and chance also lower the ratio somewhat, so only trust it fully when it is
+    // below a tenth.
+    let trust = (-ratio.log10()).clamp(0.0, 1.0);
+    let typical = (keys.typical * ratio.powf(trust)).max(keys.low);
+    // Keys missing from the sample hold about as many rows as those found once.
+    let unseen = (all.once / all.rows + 2.0 / all.rows.sqrt()).min(1.0);
+    Distinct {
+        low: keys.low,
+        typical,
+        high: (typical + key_rows * unseen).min(keys.high).max(typical),
+    }
+}
+
 /// Confidence for an uncertain size, or `None` when the range is within 10%.
 fn range_confidence(low: u64, size: u64, high: u64) -> Option<Confidence> {
     let (low, size, high) = (low.max(1) as f64, size.max(1) as f64, high as f64);
@@ -825,6 +909,8 @@ fn new_value_width(
     let typmod = match (ty.name.as_str(), &args[..]) {
         ("character varying" | "character", [n, ..]) => n + 4,
         ("character", []) if ty.typmod == -1 => 5, // char means char(1)
+        ("bit" | "bit varying", [n, ..]) => *n,
+        ("bit", []) if ty.typmod == -1 => 1, // bit means bit(1)
         ("numeric", [p]) => (p << 16) + 4,
         ("numeric", [p, s, ..]) => ((p << 16) | (s & 0x7ff)) + 4,
         _ => ty.typmod,
@@ -837,7 +923,7 @@ fn new_value_width(
                 "--avg-length {length} is longer than {declared} allows"
             )));
         }
-        if ty.name != "character" {
+        if !matches!(ty.name.as_str(), "character" | "bit") {
             return Ok(Width::exact(layout::varlena_size(u64::from(length))));
         }
     }
@@ -868,6 +954,17 @@ fn stored_width(ty: &TypeInfo, typmod: i32) -> Width {
     };
     match (ty.name.as_str(), limit) {
         ("character", Some(n)) => Width::exact(layout::varlena_size(n)),
+        // Bits are packed after a four-byte length.
+        ("bit", _) if typmod > 0 => Width::exact(layout::varlena_size(bit_bytes(typmod))),
+        ("bit varying", _) if typmod > 0 => guess(
+            layout::varlena_size(4),
+            layout::varlena_size(bit_bytes(typmod.div_euclid(2).max(1))),
+            layout::varlena_size(bit_bytes(typmod)),
+            Confidence::Medium,
+        ),
+        // The range type, two bounds and a flag byte; open or empty ranges are smaller.
+        ("int4range" | "daterange", _) => guess(6, 14, 14, Confidence::Medium),
+        ("int8range" | "tsrange" | "tstzrange", _) => guess(6, 22, 22, Confidence::Medium),
         ("character varying", Some(n)) => guess(
             layout::varlena_size(1),
             layout::varlena_size(n.div_ceil(2)),
@@ -888,6 +985,11 @@ fn stored_width(ty: &TypeInfo, typmod: i32) -> Width {
             Confidence::Low,
         ),
     }
+}
+
+/// Payload of a bit string.
+fn bit_bytes(bits: i32) -> u64 {
+    4 + (bits.max(0) as u64).div_ceil(8)
 }
 
 /// Stored size of a full `numeric(p,s)`: a header and two bytes for each group of
@@ -950,6 +1052,19 @@ mod tests {
         let mut basis = Basis::new();
         let w = new_value_width(&ty("character", -1, 4), "char", None, 4, &mut basis);
         assert_eq!(w.unwrap(), Width::exact(2));
+    }
+
+    #[test]
+    fn bits_and_ranges_have_a_known_size() {
+        let mut basis = Basis::new();
+        let mut width = |name: &str, declared: &str| {
+            new_value_width(&ty(name, -1, 4), declared, None, 4, &mut basis).unwrap()
+        };
+        assert_eq!(width("bit", "bit(16)"), Width::exact(7));
+        assert_eq!(width("bit", "bit"), Width::exact(6));
+        assert_eq!(width("bit varying", "bit varying(40)").high, 10);
+        assert_eq!(width("int4range", "int4range").typical, 14);
+        assert_eq!(width("tstzrange", "tstzrange").typical, 22);
     }
 
     #[test]
@@ -1025,6 +1140,30 @@ mod tests {
         let (a, b) = (stats(2.0, vec![0.5, 0.5]), stats(3.0, vec![0.4, 0.3, 0.3]));
         let keys = distinct_keys(&[Some(&a), Some(&b)], 1000.0, 1000.0);
         assert_eq!((keys.low, keys.typical, keys.high), (3.0, 6.0, 6.0));
+    }
+
+    #[test]
+    fn columns_that_depend_on_each_other_have_fewer_combinations() {
+        let sampled = |distinct, once| SampledValues {
+            rows: 3000.0,
+            distinct,
+            once,
+        };
+        let independent = Distinct {
+            low: 500.0,
+            typical: 25_000.0,
+            high: 25_000.0,
+        };
+        // 500 cities in 50 countries: every city belongs to one country.
+        let sample = [sampled(500.0, 5.0), sampled(50.0, 0.0), sampled(500.0, 5.0)];
+        let keys = dependent_keys(independent, &sample, 200_000.0);
+        assert!(keys.typical < 520.0, "{}", keys.typical);
+        // Two columns without any relation keep the product.
+        let sample = [sampled(20.0, 0.0), sampled(10.0, 0.0), sampled(200.0, 0.0)];
+        assert_eq!(
+            dependent_keys(independent, &sample, 200_000.0).typical,
+            25_000.0
+        );
     }
 
     #[test]

@@ -20,7 +20,11 @@ const SAMPLE_PAGES: u64 = 500;
 /// Rows kept from those pages, spread evenly over them.
 const SAMPLE_ROWS: u64 = 10_000;
 /// Largest partitions sampled; the others are assumed to look alike.
-const SAMPLED_PARTITIONS: usize = 5;
+pub const SAMPLED_PARTITIONS: usize = 5;
+
+/// Pages read to see how columns depend on each other, with about one row from each:
+/// neighbouring rows are often alike.
+const COMBINATION_PAGES: f64 = 3000.0;
 
 /// How a B-tree stores a `name`.
 const CSTRING: Attr = Attr { len: -2, align: 1 };
@@ -30,6 +34,15 @@ pub type WidthSample = Vec<Vec<Option<u64>>>;
 
 /// Statistics by relation OID and column name.
 pub type StatsMap = HashMap<(u32, String), ColumnStats>;
+
+/// Different values found in a sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampledValues {
+    pub rows: f64,
+    pub distinct: f64,
+    /// Values that occur once in the sample.
+    pub once: f64,
+}
 
 /// How often the keys of an index occur in one table or partition.
 #[derive(Debug, Clone, Default)]
@@ -582,6 +595,50 @@ impl DatabaseService {
             }
         }
         Ok(counts)
+    }
+
+    /// Different values in a sample: one entry for each column, then one for all
+    /// columns together. `None` when there is nothing to read.
+    pub async fn sample_combinations(
+        &self,
+        storage: &Storage,
+        rows: f64,
+        columns: &[&Column],
+    ) -> Result<Option<Vec<SampledValues>>, AppError> {
+        if storage.pages == 0 || rows < 1.0 {
+            return Ok(None);
+        }
+        let percent = (100.0 * COMBINATION_PAGES / storage.pages as f64).min(100.0);
+        let keep = (COMBINATION_PAGES / (rows * percent / 100.0)).min(1.0);
+        let names: Vec<String> = columns.iter().map(|c| quote_ident(&c.name)).collect();
+        let all = names.join(", ");
+        let each: Vec<String> = names.iter().map(|n| format!("({n})")).collect();
+        let sql = format!(
+            "select sum(n)::float8, count(*)::float8, count(*) filter (where n = 1)::float8
+             from (select grouping({all}) as g, count(*) as n
+                   from (select {all} from only {}
+                         tablesample system ({percent}) where random() < {keep}) s
+                   group by grouping sets ({}, ({all}))) k
+             group by g order by g desc",
+            storage.sql_name,
+            each.join(", "),
+        );
+        match self.client.query(&sql, &[]).await {
+            // The same column twice gives fewer groups; there is nothing to learn then.
+            Ok(found) if found.len() == columns.len() + 1 => Ok(Some(
+                found
+                    .iter()
+                    .map(|r| SampledValues {
+                        rows: r.get(0),
+                        distinct: r.get(1),
+                        once: r.get(2),
+                    })
+                    .collect(),
+            )),
+            Ok(_) => Ok(None),
+            Err(e) if e.code() == Some(&SqlState::INSUFFICIENT_PRIVILEGE) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Column sets that a unique index or primary key covers, by relation OID.

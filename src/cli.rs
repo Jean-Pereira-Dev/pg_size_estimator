@@ -126,6 +126,12 @@ pub enum Command {
         table: String,
         /// Comma-separated columns, e.g. "customer_id,created_at"
         columns: String,
+        /// Estimate a UNIQUE index or primary key
+        #[arg(long)]
+        unique: bool,
+        /// Comma-separated columns of an INCLUDE clause
+        #[arg(long, default_value = "", hide_default_value = true)]
+        include: String,
     },
     /// Show the size of a view or materialized view
     View {

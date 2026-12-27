@@ -23,6 +23,9 @@ Notes:       B-tree with the default fillfactor, as written by CREATE INDEX.
 
 Building that index for real produced a file of exactly 63102976 bytes.
 
+**[See how accurate it is](ACCURACY.md)**: every estimate compared with the real size, on
+PostgreSQL 15 to 19.
+
 ## Contents
 
 - [Install](#install)
@@ -30,6 +33,7 @@ Building that index for real produced a file of exactly 63102976 bytes.
 - [Commands](#commands)
 - [Connecting](#connecting)
 - [How accurate is it?](#how-accurate-is-it)
+  ([all results](ACCURACY.md))
 - [How it works](#how-it-works)
 - [Limits](#limits)
 - [Contributing](#contributing)
@@ -104,6 +108,7 @@ Shows the size PostgreSQL reports, including indexes, TOAST and all partitions.
 ```bash
 pg_size_estimator -d shop index orders customer_id
 pg_size_estimator -d shop index orders 'customer_id,"Created At"'
+pg_size_estimator -d shop index orders id --unique --include status,total
 ```
 
 Estimates a B-tree index, including the space PostgreSQL saves by merging repeated
@@ -255,14 +260,14 @@ rejects any write.
 
 ## Limits
 
-- Only B-tree indexes on plain columns. No GIN, GiST, BRIN, partial or expression
-  indexes.
+- Only B-tree indexes on plain columns, with or without `UNIQUE` and `INCLUDE`. No GIN,
+  GiST, BRIN, partial or expression indexes.
 - Estimates describe a freshly built object. Tables and indexes grow beyond that
   with updates and deletes (bloat).
 - Compression of large values (TOAST) is not modelled, so long text and JSON may
   take less space than estimated.
-- For index columns that depend on each other, such as city and country, the
-  estimate can be too high unless you use `--exact-count`.
+- How several index columns depend on each other, such as city and country, is judged
+  from a small sample. Use `--exact-count` for a precise size.
 - While an older transaction is open, PostgreSQL also puts recently deleted rows into
   a new index, which then gets larger than estimated.
 - PostgreSQL 16 and newer may add up to 512 kB of empty pages to a table after a

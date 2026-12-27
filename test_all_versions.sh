@@ -37,7 +37,7 @@ for version in "${versions[@]}"; do
     until podman exec "$pod-db" pg_isready --quiet --host localhost; do sleep 1; done
 
     podman exec "$pod-rust" bash -c '
-        cargo test --locked --release --all-features &&
+        cargo test --locked --release --all-features -- --nocapture &&
         cargo test --locked --release --test scale_integration \
             --test large_physical_validation_integration -- --ignored --nocapture
     ' 2>&1 | tee -a "$log" || failed+=("$version")
@@ -54,6 +54,7 @@ table() {
             sub(/^(  exact |index )/, "", line)
             name = substr(line, 1, index(line, " estimated ") - 1)
             sub(/ +$/, "", name)
+            sub(/^on /, "type ", name)
             split(substr(line, index(line, " actual ") + 8), f, " ")
             if (!(name in size)) order[++n] = name
             size[name] = f[1] " " f[2]

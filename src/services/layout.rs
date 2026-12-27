@@ -292,6 +292,8 @@ pub struct BtreeKeys {
     pub null_rows: f64,
     /// Whether all entries have the same size.
     pub uniform: bool,
+    /// Average entry size of the key columns alone.
+    pub separator: f64,
     /// Whether PostgreSQL can merge equal keys into posting lists.
     pub dedup: bool,
 }
@@ -326,7 +328,7 @@ pub fn btree_bytes(keys: &BtreeKeys) -> u64 {
     // Inner pages hold one separator per child; a repeated key carries a row
     // pointer as tie-breaker.
     let tie_breaker = if repeated { 8.0 } else { 0.0 };
-    let separator = tuple + tie_breaker + LINE_POINTER as f64;
+    let separator = keys.separator + tie_breaker + LINE_POINTER as f64;
     let fanout = ((BTREE_USABLE - BTREE_INNER_FREE) as f64 / separator)
         .floor()
         .max(2.0);
@@ -404,6 +406,7 @@ mod tests {
             groups: even_groups(200_000.0, 200_000.0, 16.0),
             null_rows: 0.0,
             uniform: true,
+            separator: 16.0,
             dedup: true,
         };
         assert_eq!(btree_bytes(&keys), 551 * PAGE);
@@ -415,6 +418,7 @@ mod tests {
             groups: even_groups(200_000.0, 5.0, 16.0),
             null_rows: 0.0,
             uniform: true,
+            separator: 16.0,
             dedup: true,
         };
         let without = BtreeKeys {
@@ -430,6 +434,7 @@ mod tests {
             groups: even_groups(0.0, 0.0, 16.0),
             null_rows: 0.0,
             uniform: true,
+            separator: 16.0,
             dedup: true,
         };
         assert_eq!(btree_bytes(&keys), PAGE);

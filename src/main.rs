@@ -7,7 +7,7 @@ mod cli;
 use clap::Parser;
 use cli::{split_columns, Cli, Command, Output};
 use pg_size_estimator::config::database::DatabaseConfig;
-use pg_size_estimator::controllers::estimation_controller::EstimationController;
+use pg_size_estimator::controllers::estimation_controller::{EstimationController, IndexOptions};
 use pg_size_estimator::models::estimation::NewColumnAssumption;
 use pg_size_estimator::services::database_service::DatabaseService;
 use pg_size_estimator::services::physical_validator::{PhysicalValidator, ValidationScope};
@@ -59,9 +59,18 @@ async fn run(cli: Cli) -> Result<ExitCode, AppError> {
                 .estimate_add_column(&table, &column_type, nullable, assumption, avg_length)
                 .await?
         }
-        Command::Index { table, columns } => {
+        Command::Index {
+            table,
+            columns,
+            unique,
+            include,
+        } => {
+            let options = IndexOptions {
+                unique,
+                include: split_columns(&include),
+            };
             controller
-                .estimate_create_index(&table, &split_columns(&columns))
+                .estimate_index(&table, &split_columns(&columns), &options)
                 .await?
         }
         Command::View { name, materialized } => {

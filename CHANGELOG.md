@@ -16,6 +16,9 @@
 - Release files are signed by GitHub; check them with `gh attestation verify`.
 - `--exact-count` counts rows and repeated index keys instead of using statistics.
 - [ACCURACY.md](ACCURACY.md) compares estimates with real sizes on every PostgreSQL version.
+- `index --unique` and `index --include`.
+- Index columns that depend on each other, such as city and country, are recognised.
+- Known sizes for bit strings and ranges, which were guessed as text.
 - Index estimates show a size range when the statistics are not precise enough.
 - The peak size while backfilling a new column.
 - Partitions at every level.
